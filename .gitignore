@@ -1,0 +1,8 @@
+__pycache__/
+build/
+build_friend/
+dist/
+dist_friend/
+friend_only/
+*.log
+icon.ico

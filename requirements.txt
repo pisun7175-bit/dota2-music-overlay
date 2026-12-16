@@ -1,0 +1,11 @@
+pycaw
+comtypes
+psutil
+Pillow
+pystray
+certifi
+pyinstaller
+winrt-runtime
+winrt-Windows.Media.Control
+winrt-Windows.Foundation
+winrt-Windows.Storage.Streams
