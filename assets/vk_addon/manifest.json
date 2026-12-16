@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Dota Overlay Web Music Bridge (VK + Яндекс Музыка)",
+  "version": "1.2.0",
+  "description": "Передаёт название трека, артиста, HD-обложку, перемотку и кнопки управления из ВК Музыки и Яндекс Музыки в браузере в игровой оверлей Dota Overlay.",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://vk.com/*",
+        "*://*.vk.com/*",
+        "*://vk.ru/*",
+        "*://*.vk.ru/*",
+        "*://music.yandex.ru/*",
+        "*://music.yandex.kz/*",
+        "*://music.yandex.by/*",
+        "*://music.yandex.com/*"
+      ],
+      "js": ["vk_mediasession.user.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
