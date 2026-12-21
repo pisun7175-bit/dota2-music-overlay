@@ -6,6 +6,7 @@
 3. Авто-приглушение музыки при удержании кнопки войса (Push-to-Talk, клавиатура + боковые кнопки мыши)
 4. Фоновый лайк трека в Яндекс Музыке и ВК без потери фокуса игры
 """
+import bisect
 import colorsys
 import ctypes
 import http.server
@@ -17,10 +18,10 @@ import subprocess
 import sys
 import threading
 import time
-from ctypes import wintypes
-
+import urllib.parse
 import urllib.request
 import webbrowser
+from ctypes import wintypes
 import psutil
 from PIL import Image
 
@@ -380,15 +381,16 @@ def ensure_dota_gsi_installed():
 class DotaGSIServer:
     """
     Локальный приёмник состояния Dota 2 (127.0.0.1:43851).
-    Определяет состояние игрока:
-      - 'inactive' : Дота не шлёт пакеты (>12 сек)
-      - 'chill'    : главное меню, выбор героев, пауза или герой мёртв (в таверне)
-      - 'combat'   : идёт матч, не пауза, герой жив
+    Определяет состояние игрока ('inactive' | 'chill' | 'combat')
+    и отслеживает игровые часы матча (clock_time) для напоминаний о лотосах, рунах мудрости и торменторе.
     """
-    def __init__(self, on_state_change):
+    def __init__(self, on_state_change, on_clock_event=None):
         self.on_state_change = on_state_change
+        self.on_clock_event = on_clock_event
         self.last_packet_ts = 0.0
         self.state = "inactive"
+        self.clock_time = None
+        self._fired_events = set()
         self._server = None
         threading.Thread(target=self._serve, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
@@ -398,16 +400,58 @@ class DotaGSIServer:
             self.state = new_state
             self.on_state_change(new_state)
 
+    def _check_match_timers(self, sec):
+        if not self.on_clock_event or sec < 60:
+            return
+        if sec < 90 and len(self._fired_events) > 3:
+            self._fired_events.clear()
+
+        # (тип, период_сек, первый_спавн_сек, за_сколько_сек_предупредить, текст)
+        specs = (
+            ("lotus", 180, 180, 15, "Лотос через 15 сек! (3:00)"),
+            ("wisdom", 420, 420, 20, "Руна мудрости через 20с!"),
+            ("tormentor", 0, 1200, 20, "Торментор через 20с! (20:00)"),
+            ("power", 120, 360, 15, "Руна на реке через 15с!"),
+        )
+        for kind, period, first_sp, lead, label in specs:
+            if period == 0:
+                spawn = first_sp
+            else:
+                k = max(1, (sec + lead + 4) // period)
+                spawn = k * period
+                if spawn < first_sp:
+                    continue
+            trig = spawn - lead
+            if (trig - 2) <= sec <= (trig + 3):
+                ev_key = (kind, spawn)
+                if ev_key not in self._fired_events:
+                    self._fired_events.add(ev_key)
+                    m, s = divmod(spawn, 60)
+                    msg = label if "(" in label else f"{label} ({m}:{s:02d})"
+                    try:
+                        self.on_clock_event(kind, msg)
+                    except Exception:
+                        pass
+
     def _parse_payload(self, data):
         self.last_packet_ts = time.monotonic()
         mp = data.get("map")
         hero = data.get("hero")
         if not isinstance(mp, dict):
             # В главном меню Доты блок map отсутствует
+            self.clock_time = None
             self._set_state("chill")
             return
         gstate = mp.get("game_state", "")
         paused = bool(mp.get("paused", False))
+        ct = mp.get("clock_time")
+        if isinstance(ct, (int, float)):
+            self.clock_time = int(ct)
+            if self.clock_time < 30 and self._fired_events:
+                self._fired_events.clear()
+            if gstate == "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS" and not paused:
+                self._check_match_timers(self.clock_time)
+
         if paused:
             self._set_state("chill")
             return
@@ -769,7 +813,7 @@ def is_placeholder_media_title(title, artist=""):
     t = re.sub(r"^\(\d+\)\s*", "", t).strip()
     if not t or t in PLACEHOLDER_MEDIA_TITLES:
         return True
-    if "воспроизводит медиа" in t or "is playing media" in t:
+    if "воспроизводит медиа" in t or "is playing media" in t or "собираем музыку для вас" in t:
         return True
     return False
 
@@ -1538,3 +1582,147 @@ def export_vk_browser_addon(bundled_addon_dir):
     except Exception:
         pass
     return dst_dir
+
+
+# ---------------------------------------------------------------- 5. Проверка активного окна Dota 2 (для Dodge Mode)
+_FG_CACHE = {"hwnd": 0, "ts": 0.0, "is_dota": False}
+
+
+def is_dota_foreground():
+    """Быстро проверяет (с кэшем по HWND), является ли Dota 2 текущим активным окном."""
+    now = time.monotonic()
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        if hwnd == _FG_CACHE["hwnd"] and (now - _FG_CACHE["ts"]) < 0.6:
+            return _FG_CACHE["is_dota"]
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        is_dota = False
+        if pid.value:
+            try:
+                is_dota = psutil.Process(pid.value).name().lower() == "dota2.exe"
+            except Exception:
+                is_dota = False
+        _FG_CACHE["hwnd"] = hwnd
+        _FG_CACHE["ts"] = now
+        _FG_CACHE["is_dota"] = is_dota
+        return is_dota
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 6. Караоке-строка текста песни (LRCLIB Synced Lyrics)
+_LRC_TAG_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LYRICS_CACHE = {}
+_LYRICS_LOCK = threading.Lock()
+
+
+def parse_lrc_lines(lrc_text):
+    """Парсит синхронный LRC-текст в отсортированный список [(секунды, строка), ...]."""
+    if not lrc_text:
+        return []
+    entries = []
+    for raw_ln in lrc_text.splitlines():
+        tags = list(_LRC_TAG_RE.finditer(raw_ln))
+        if not tags:
+            continue
+        lyric = _LRC_TAG_RE.sub("", raw_ln).strip()
+        for m in tags:
+            mm = int(m.group(1))
+            ss = int(m.group(2))
+            frac_s = m.group(3) or "0"
+            frac = int(frac_s) / (1000.0 if len(frac_s) == 3 else (100.0 if len(frac_s) == 2 else 10.0))
+            entries.append((mm * 60.0 + ss + frac, lyric))
+    entries.sort(key=lambda x: x[0])
+    return entries
+
+
+def lookup_lyric_line(parsed_lines, pos_sec):
+    """Возвращает текущую строчку песни для позиции pos_sec (с опережением 0.22 сек под вокал)."""
+    if not parsed_lines:
+        return ""
+    times = [x[0] for x in parsed_lines]
+    idx = bisect.bisect_right(times, float(pos_sec) + 0.22) - 1
+    if idx < 0:
+        return ""
+    return parsed_lines[idx][1]
+
+
+def _clean_query_title(s):
+    s = re.sub(r"\s*[\(\[](?:feat\.?|ft\.?|prod\.?|ost|remix|slowed|speed up)[^\)\]]*[\)\]]", "", s, flags=re.I)
+    return s.strip()
+
+
+def fetch_synced_lyrics(title, artist, duration=0.0):
+    """
+    Ищет синхронный текст (.lrc) в открытой базе LRCLIB (бесплатно, без API-ключей).
+    Кэширует результат в памяти, чтобы не делать повторных запросов.
+    """
+    t = (title or "").strip()
+    a = (artist or "").strip()
+    if not t or is_placeholder_media_title(t, a) or is_voice_message_metadata(t, a):
+        return []
+
+    cache_key = (t.lower(), a.lower())
+    with _LYRICS_LOCK:
+        if cache_key in _LYRICS_CACHE:
+            return _LYRICS_CACHE[cache_key]
+
+    headers = {
+        "User-Agent": "DotaOverlay/3.13 (https://github.com/pisun7175-bit/dota2-music-overlay)",
+        "Accept": "application/json",
+    }
+    ctx = _https_ctx()
+    parsed = []
+
+    def _query_json(url):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    # 1. Точный запрос /api/get (если известен артист)
+    if a:
+        try:
+            params = {"track_name": t, "artist_name": a}
+            if duration and duration > 15:
+                params["duration"] = int(round(duration))
+            data = _query_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
+            if isinstance(data, dict) and data.get("syncedLyrics"):
+                parsed = parse_lrc_lines(data["syncedLyrics"])
+        except Exception:
+            pass
+
+    # 2. Поиск /api/search (в том числе по очищенному от "(feat. ...)" названию и первому артисту)
+    if not parsed:
+        primary_artist = a.split(",")[0].strip() if a else ""
+        queries = [(t, primary_artist)]
+        ct = _clean_query_title(t)
+        if ct and ct.lower() != t.lower():
+            queries.append((ct, primary_artist))
+
+        for qt, qa in queries:
+            try:
+                q_str = f"{qa} {qt}".strip() if qa else qt
+                items = _query_json(
+                    "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q_str})
+                )
+                if isinstance(items, list):
+                    synced_items = [it for it in items if isinstance(it, dict) and it.get("syncedLyrics")]
+                    if synced_items:
+                        if duration and duration > 15:
+                            synced_items.sort(key=lambda it: abs(float(it.get("duration") or 0) - duration))
+                        parsed = parse_lrc_lines(synced_items[0]["syncedLyrics"])
+                        if parsed:
+                            break
+            except Exception:
+                pass
+
+    with _LYRICS_LOCK:
+        if len(_LYRICS_CACHE) >= 80:
+            _LYRICS_CACHE.pop(next(iter(_LYRICS_CACHE)))
+        _LYRICS_CACHE[cache_key] = parsed
+    return parsed
+

@@ -45,9 +45,12 @@ from features import (
     ensure_dota_gsi_installed,
     export_vk_browser_addon,
     extract_cover_accent,
+    fetch_synced_lyrics,
     is_browser_playing_music_only,
+    is_dota_foreground,
     is_placeholder_media_title,
     is_voice_message_metadata,
+    lookup_lyric_line,
     open_app_github_page,
     open_fckcensor_download_page,
     read_browser_vk_or_web_track,
@@ -67,7 +70,7 @@ from icons import (
 
 APP_NAME = "DotaOverlay"
 APP_TITLE = "Dota Overlay"
-APP_VERSION = "3.11"
+APP_VERSION = "3.13"
 
 YANDEX_EXE = "яндекс музыка.exe"
 FCK_EXE = "f_ckcensor.exe"
@@ -244,6 +247,8 @@ DEFAULT_HOTKEYS = {
     "like": {"mods": MOD_CONTROL | MOD_SHIFT, "vk": 0x4C},        # Ctrl+Shift+L
     "copy_track": {"mods": MOD_CONTROL | MOD_SHIFT, "vk": 0x43},  # Ctrl+Shift+C
     "ghost": {"mods": MOD_CONTROL | MOD_SHIFT, "vk": 0x47},       # Ctrl+Shift+G
+    "lyrics": {"mods": MOD_CONTROL | MOD_ALT, "vk": 0x4B},        # Ctrl+Alt+K
+    "history": {"mods": MOD_CONTROL | MOD_ALT, "vk": 0x48},       # Ctrl+Alt+H
     "settings": {"mods": MOD_CONTROL | MOD_SHIFT, "vk": 0x30},    # Ctrl+Shift+0
 }
 
@@ -259,7 +264,17 @@ HOTKEY_LABELS = [
     ("like", "Лайк текущему треку (♥)"),
     ("copy_track", "Скопировать название трека"),
     ("ghost", "Призрачный режим (клики сквозь)"),
+    ("lyrics", "Караоке-текст песни вкл/выкл"),
+    ("history", "История последних треков"),
     ("settings", "Открыть настройки"),
+]
+
+POSITION_PRESETS = [
+    ("top_left", "↖ Левый верх"),
+    ("dota_score", "⬆ У счёта Доты"),
+    ("top_right", "↗ Правый верх"),
+    ("above_minimap", "↙ Над миникартой"),
+    ("bottom_right", "↘ Правый низ"),
 ]
 
 REPEATABLE_ACTIONS = {"vol_up", "vol_down", "seek_back", "seek_fwd"}
@@ -296,6 +311,18 @@ DEFAULTS = {
     "time_mode": "elapsed",
     "show_clock": True,
     "clock_seconds": False,
+    "show_eq": True,
+    "show_lyrics": True,
+    "history_enabled": True,
+    "recent_tracks": [],
+    "snap_edges": True,
+    "dodge_enabled": True,
+    "dodge_mode": "dota",
+    "gsi_timers": True,
+    "gsi_timer_lotus": True,
+    "gsi_timer_wisdom": True,
+    "gsi_timer_tormentor": True,
+    "gsi_timer_power": False,
     "hotkeys": DEFAULT_HOTKEYS,
 }
 
@@ -824,7 +851,24 @@ class AppVolume:
         self._unmute_pending = False
         self._muted_cached = False
         self._last_cmd_ts = 0.0
+        self._meter_evt = threading.Event()
+        self._meter_wanted = False
+        self._live_peak = 0.0
         threading.Thread(target=self._fader_loop, daemon=True, name="dota_vol_fader").start()
+        threading.Thread(target=self._meter_loop, daemon=True, name="dota_vol_meter").start()
+
+    def set_meter_active(self, active):
+        want = bool(active)
+        if want != self._meter_wanted:
+            self._meter_wanted = want
+            if want:
+                self._meter_evt.set()
+            else:
+                self._meter_evt.clear()
+                self._live_peak = 0.0
+
+    def get_live_peak(self):
+        return self._live_peak if self._meter_wanted else 0.0
 
     def current_targets(self):
         with self._lock:
@@ -852,7 +896,7 @@ class AppVolume:
                 self._cur_vol = None
                 self._fading = False
 
-    def _sessions(self):
+    def _session_objs(self):
         with self._lock:
             targets = self._targets
             mode = self._mode
@@ -866,7 +910,7 @@ class AppVolume:
         for s in all_sessions:
             try:
                 if s.Process and s.Process.name().lower() in targets:
-                    res.append(s.SimpleAudioVolume)
+                    res.append(s)
             except Exception:
                 pass
 
@@ -881,7 +925,7 @@ class AppVolume:
                         continue
                     stem = pname[:-4] if pname.endswith(".exe") else pname
                     if len(stem) >= 3 and stem in appid:
-                        res.append(s.SimpleAudioVolume)
+                        res.append(s)
                 except Exception:
                     pass
 
@@ -893,10 +937,41 @@ class AppVolume:
             for s in all_sessions:
                 try:
                     if s.Process and s.Process.name().lower() in safe_music_exes:
-                        res.append(s.SimpleAudioVolume)
+                        res.append(s)
                 except Exception:
                     pass
         return res
+
+    def _sessions(self):
+        return [s.SimpleAudioVolume for s in self._session_objs()]
+
+    def _meter_loop(self):
+        try:
+            import comtypes
+            from pycaw.pycaw import IAudioMeterInformation
+            comtypes.CoInitialize()
+        except Exception:
+            return
+        while True:
+            self._meter_evt.wait()
+            if not self._meter_wanted:
+                self._live_peak = 0.0
+                time.sleep(0.05)
+                continue
+            pk = 0.0
+            try:
+                for s in self._session_objs():
+                    try:
+                        m = s._ctl.QueryInterface(IAudioMeterInformation)
+                        v = float(m.GetPeakValue())
+                        if v > pk:
+                            pk = v
+                    except Exception:
+                        pass
+            except Exception:
+                pk = 0.0
+            self._live_peak = pk
+            time.sleep(0.042)
 
     def _read_hw(self):
         ss = self._sessions()
@@ -1083,6 +1158,10 @@ class MediaWatcher:
         self.manager = None
         self.session = None
         self._last_key = None
+        self._last_has_thumb = False
+        self._last_thumb_retry = 0.0
+        self._last_valid_meta = {}
+        self._prop_fail_streak = 0
         self._last_appid = None
         self._last_playing_appid = ""
         self._last_playing_ts = 0.0
@@ -1096,6 +1175,7 @@ class MediaWatcher:
     def set_source_mode(self, mode):
         self.source_mode = mode
         self._last_key = None
+        self._last_has_thumb = False
         self._last_playing_appid = ""
         self._direct_browser_exe = None
 
@@ -1103,11 +1183,31 @@ class MediaWatcher:
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._main())
 
+    @staticmethod
+    async def _await_winrt(coro, timeout=1.6):
+        """
+        Безопасное ожидание WinRT IAsyncOperation без вечного дедлока pywinrt 4.x:
+        в pywinrt 4.x одиночный task.cancel() внутри asyncio.wait_for ждёт op.completed вечно,
+        поэтому при таймауте посылаем двойной cancel() (abandoned=True) через asyncio.wait.
+        """
+        task = asyncio.ensure_future(coro)
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+        if done:
+            return task.result()
+        task.cancel()
+        done2, _ = await asyncio.wait((task,), timeout=0.06)
+        if not done2:
+            task.cancel()
+            await asyncio.wait((task,), timeout=0.04)
+        raise TimeoutError("WinRT async operation timed out")
+
     async def _run_com_safe(self, fn, *args, timeout=1.4, default=None):
         try:
-            return await asyncio.wait_for(
-                self.loop.run_in_executor(self._com_pool, fn, *args), timeout=timeout
-            )
+            fut = self.loop.run_in_executor(self._com_pool, fn, *args)
+            done, _ = await asyncio.wait((fut,), timeout=timeout)
+            if done:
+                return fut.result()
+            return default
         except Exception:
             return default
 
@@ -1138,7 +1238,7 @@ class MediaWatcher:
 
         st, sa = "", ""
         try:
-            pr = await asyncio.wait_for(s.try_get_media_properties_async(), timeout=1.2)
+            pr = await self._await_winrt(s.try_get_media_properties_async(), timeout=1.1)
             if pr:
                 st, sa = (pr.title or ""), (pr.artist or "")
         except Exception:
@@ -1167,12 +1267,62 @@ class MediaWatcher:
             try:
                 sessions = list(self.manager.get_sessions())
             except Exception:
+                self._prop_fail_streak += 2
                 sessions = []
 
         now = time.monotonic()
         raw_candidates = [s for s in sessions if self._matches_mode(s.source_app_user_model_id)]
+
+        # Быстрый путь: если уже играет выделенный десктопный музыкальный клиент (ЯМ / Spotify / YTM / SC),
+        # выбираем его мгновенно, не опрашивая фоновые вкладки браузеров каждые 0.35 сек!
+        native_playing = []
+        native_any = []
+        for s in raw_candidates:
+            k = classify_appid(s.source_app_user_model_id or "")
+            if k in ("yandex", "spotify", "ytm", "soundcloud"):
+                native_any.append(s)
+                try:
+                    if int(s.get_playback_info().playback_status) == 4:
+                        native_playing.append(s)
+                except Exception:
+                    pass
+
+        if native_playing and self.source_mode != "web":
+            pool = native_playing
+            if self.source_mode == "yandex":
+                ym_p = [s for s in pool if classify_appid(s.source_app_user_model_id) == "yandex"]
+                if ym_p:
+                    pool = ym_p
+            elif self.source_mode == "spotify":
+                sp_p = [s for s in pool if classify_appid(s.source_app_user_model_id) == "spotify"]
+                if sp_p:
+                    pool = sp_p
+            chosen = pool[0]
+            if len(pool) > 1 and self._last_playing_appid:
+                for s in pool:
+                    if (s.source_app_user_model_id or "") == self._last_playing_appid:
+                        chosen = s
+                        break
+            self._last_playing_appid = chosen.source_app_user_model_id or ""
+            self._last_playing_ts = now
+            self._direct_browser_exe = None
+            return chosen
+
         filtered = []
         for s in raw_candidates:
+            aid = s.source_app_user_model_id or ""
+            k = classify_appid(aid)
+            if k != "web":
+                filtered.append(s)
+                continue
+            # Если открыт родной десктопный плеер (на паузе), не дёргаем стоящие на паузе вкладки браузера
+            if native_any and self.source_mode != "web":
+                try:
+                    is_pl = int(s.get_playback_info().playback_status) == 4
+                except Exception:
+                    is_pl = False
+                if not is_pl and aid != self._last_playing_appid:
+                    continue
             if await self._is_web_session_music(s):
                 filtered.append(s)
 
@@ -1288,12 +1438,12 @@ class MediaWatcher:
             return None
         try:
             from winrt.windows.storage.streams import DataReader
-            stream = await asyncio.wait_for(ref.open_read_async(), timeout=1.8)
+            stream = await self._await_winrt(ref.open_read_async(), timeout=1.8)
             size = int(stream.size)
             if size <= 0 or size > 12_000_000:
                 return None
             reader = DataReader(stream)
-            await asyncio.wait_for(reader.load_async(size), timeout=1.8)
+            await self._await_winrt(reader.load_async(size), timeout=1.8)
             buf = bytearray(size)
             reader.read_bytes(buf)
             return bytes(buf)
@@ -1307,7 +1457,7 @@ class MediaWatcher:
                 GlobalSystemMediaTransportControlsSessionManager as _Mgr,
             )
             Mgr = _Mgr
-            self.manager = await asyncio.wait_for(Mgr.request_async(), timeout=4.0)
+            self.manager = await self._await_winrt(Mgr.request_async(), timeout=4.0)
         except Exception as e:
             write_log(f"SMTC init fallback (using direct WASAPI): {e}")
             self.manager = None
@@ -1315,10 +1465,16 @@ class MediaWatcher:
         last_mgr_retry = time.monotonic()
         while True:
             try:
-                if self.manager is None and Mgr is not None and (time.monotonic() - last_mgr_retry) >= 10.0:
-                    last_mgr_retry = time.monotonic()
+                now_loop = time.monotonic()
+                need_reinit = (
+                    (self.manager is None and (now_loop - last_mgr_retry) >= 6.0)
+                    or (self._prop_fail_streak >= 3 and (now_loop - last_mgr_retry) >= 4.0)
+                )
+                if Mgr is not None and need_reinit:
+                    last_mgr_retry = now_loop
+                    self._prop_fail_streak = 0
                     try:
-                        self.manager = await asyncio.wait_for(Mgr.request_async(), timeout=2.5)
+                        self.manager = await self._await_winrt(Mgr.request_async(), timeout=2.8)
                     except Exception:
                         self.manager = None
 
@@ -1341,6 +1497,7 @@ class MediaWatcher:
                         key = ("direct:" + b_exe, title, artist)
                         if key != self._last_key:
                             self._last_key = key
+                            self._last_has_thumb = False
                             self.out.put(("track", {
                                 "title": title,
                                 "artist": artist,
@@ -1354,6 +1511,7 @@ class MediaWatcher:
                 elif s is None:
                     if self._last_key != "none":
                         self._last_key = "none"
+                        self._last_has_thumb = False
                         self._last_appid = None
                         self.out.put(("source", (None, self.source_mode)))
                         self.out.put(("track", None))
@@ -1363,11 +1521,18 @@ class MediaWatcher:
                     appid = s.source_app_user_model_id or ""
                     kind = classify_appid(appid)
                     try:
-                        props = await asyncio.wait_for(s.try_get_media_properties_async(), timeout=2.0)
+                        props = await self._await_winrt(s.try_get_media_properties_async(), timeout=1.6)
+                        self._prop_fail_streak = 0
                     except Exception:
                         props = None
-                    info = s.get_playback_info()
-                    playing = bool(info and int(info.playback_status) == 4)
+                        self._prop_fail_streak += 1
+
+                    try:
+                        info = s.get_playback_info()
+                        playing = bool(info and int(info.playback_status) == 4)
+                    except Exception:
+                        playing = False
+
                     title, artist = self._clean_metadata(
                         props.title if props else "", props.artist if props else "", kind
                     )
@@ -1376,6 +1541,10 @@ class MediaWatcher:
                     if kind == "web" and is_voice_message_metadata(title, artist):
                         await asyncio.sleep(0.35)
                         continue
+
+                    # Отсекаем стартовую заглушку Яндекс Музыки до загрузки трека
+                    if kind == "yandex" and not artist and is_placeholder_media_title(title, artist):
+                        title, artist = "", ""
 
                     if appid != self._last_appid:
                         self._last_appid = appid
@@ -1400,39 +1569,68 @@ class MediaWatcher:
                                 title = vk_meta["title"]
                                 artist = vk_meta.get("artist") or artist
 
-                    # Пропускаем секундную пустую паузу Electron между треками, чтобы карточка и ползунки не дёргались
+                    # Яндекс Музыка (Electron) через ~12 сек после паузы очищает SMTC-поля в ("", ""):
+                    # НИКОГДА не затираем реальный трек на экране пустой строкой «Без названия»!
                     now_m = time.monotonic()
+                    cached_meta = self._last_valid_meta.get(appid)
                     if not title and not artist:
-                        if self._empty_meta_since == 0.0:
-                            self._empty_meta_since = now_m
-                        if (now_m - self._empty_meta_since) < 1.4 and self._last_key not in (None, "none"):
-                            await asyncio.sleep(0.25)
-                            continue
-                    else:
-                        self._empty_meta_since = 0.0
+                        self.out.put(("playing", playing))
+                        if cached_meta:
+                            title, artist, cached_thumb = cached_meta
+                            key = (appid, title, artist)
+                            if key != self._last_key:
+                                self._last_key = key
+                                self._last_has_thumb = bool(cached_thumb)
+                                self.out.put(("track", {
+                                    "title": title,
+                                    "artist": artist,
+                                    "thumb": cached_thumb,
+                                    "source": kind,
+                                }))
+                        await asyncio.sleep(0.35)
+                        continue
+                    self._empty_meta_since = 0.0
 
                     key = (appid, title, artist)
                     if key != self._last_key:
                         self._last_key = key
-                        await asyncio.sleep(0.18)
+                        self._last_has_thumb = False
+                        await asyncio.sleep(0.22)
                         try:
-                            props2 = await asyncio.wait_for(s.try_get_media_properties_async(), timeout=2.0)
+                            props2 = await self._await_winrt(s.try_get_media_properties_async(), timeout=1.6)
                         except Exception:
                             props2 = None
                         if props2:
                             t2, a2 = self._clean_metadata(props2.title, props2.artist, kind)
                             if (t2 or a2) and not is_voice_message_metadata(t2, a2):
-                                if not (kind == "web" and is_placeholder_media_title(t2, a2)):
+                                if not (is_placeholder_media_title(t2, a2) and (kind == "web" or not a2)):
                                     title, artist = t2, a2
                             props = props2
                         thumb = await self._read_thumb(props.thumbnail if props else None)
                         self._last_key = (appid, title, artist)
+                        self._last_has_thumb = bool(thumb)
+                        self._last_thumb_retry = time.monotonic()
+                        self._last_valid_meta[appid] = (title, artist, thumb)
                         self.out.put(("track", {
                             "title": title,
                             "artist": artist,
                             "thumb": thumb,
                             "source": kind,
                         }))
+                    elif not self._last_has_thumb and (now_m - self._last_thumb_retry) >= 0.85:
+                        # Догружаем обложку трека, если Яндекс Музыка / браузер подтянул её чуть позже заголовка!
+                        self._last_thumb_retry = now_m
+                        if props and props.thumbnail:
+                            thumb = await self._read_thumb(props.thumbnail)
+                            if thumb:
+                                self._last_has_thumb = True
+                                self._last_valid_meta[appid] = (title, artist, thumb)
+                                self.out.put(("track", {
+                                    "title": title,
+                                    "artist": artist,
+                                    "thumb": thumb,
+                                    "source": kind,
+                                }))
                     self.out.put(("playing", playing))
 
                     try:
@@ -1490,22 +1688,29 @@ class MediaWatcher:
             appid = s.source_app_user_model_id or ""
             is_web = classify_appid(appid) == "web"
             ok = True
-            if name == "next":
-                ok = bool(await s.try_skip_next_async())
-            elif name == "prev":
-                ok = bool(await s.try_skip_previous_async())
-            elif name == "play":
-                ok = bool(await s.try_toggle_play_pause_async())
-            elif name == "seek" and arg is not None:
-                target_abs = max(0.0, self._start_sec + float(arg))
-                await s.try_change_playback_position_async(int(target_abs * 10_000_000))
-            elif name == "seek_rel" and arg is not None:
-                if self._dur_sec <= 0:
-                    return
-                new_rel = min(self._dur_sec, max(0.0, self._pos_sec + float(arg)))
-                self._pos_sec = new_rel
-                target_abs = max(0.0, self._start_sec + new_rel)
-                await s.try_change_playback_position_async(int(target_abs * 10_000_000))
+            try:
+                if name == "next":
+                    ok = bool(await self._await_winrt(s.try_skip_next_async(), timeout=1.5))
+                elif name == "prev":
+                    ok = bool(await self._await_winrt(s.try_skip_previous_async(), timeout=1.5))
+                elif name == "play":
+                    ok = bool(await self._await_winrt(s.try_toggle_play_pause_async(), timeout=1.5))
+                elif name == "seek" and arg is not None:
+                    target_abs = max(0.0, self._start_sec + float(arg))
+                    await self._await_winrt(
+                        s.try_change_playback_position_async(int(target_abs * 10_000_000)), timeout=1.5
+                    )
+                elif name == "seek_rel" and arg is not None:
+                    if self._dur_sec <= 0:
+                        return
+                    new_rel = min(self._dur_sec, max(0.0, self._pos_sec + float(arg)))
+                    self._pos_sec = new_rel
+                    target_abs = max(0.0, self._start_sec + new_rel)
+                    await self._await_winrt(
+                        s.try_change_playback_position_async(int(target_abs * 10_000_000)), timeout=1.5
+                    )
+            except Exception:
+                ok = False
 
             if not ok and is_web and name in ("next", "prev", "play"):
                 exes = map_appid_to_exes(appid)
@@ -1549,9 +1754,10 @@ class SettingsDialog:
         w.attributes("-topmost", True)
         w.protocol("WM_DELETE_WINDOW", self._close)
 
-        W, H = 524, 718
+        W = 548
+        H = min(768, max(680, w.winfo_screenheight() - 60))
         sx = (w.winfo_screenwidth() - W) // 2
-        sy = (w.winfo_screenheight() - H) // 2
+        sy = max(12, (w.winfo_screenheight() - H) // 2)
         w.geometry(f"{W}x{H}+{sx}+{sy}")
 
         hdr = tk.Frame(w, bg=bg, padx=18, pady=12)
@@ -1635,36 +1841,53 @@ class SettingsDialog:
         self._tabs[active_key].pack(fill="both", expand=True)
 
     def _section(self, parent, title, card, fg):
-        box = tk.Frame(parent, bg=card, padx=12, pady=8, highlightthickness=1,
+        box = tk.Frame(parent, bg=card, padx=11, pady=6, highlightthickness=1,
                        highlightbackground="#282a3a")
-        box.pack(fill="x", pady=(0, 8))
-        tk.Label(box, text=title, bg=card, fg=fg, font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(0, 5))
+        box.pack(fill="x", pady=(0, 6))
+        tk.Label(box, text=title, bg=card, fg=fg, font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(0, 4))
         return box
 
     # ---- Вкладка 1: Внешний вид
     def _build_look_tab(self, parent, card, bg2, fg, dim, acc):
         cfg = self.app.cfg
 
-        s1 = self._section(parent, "Формат мини-плеера", card, fg)
+        s1 = self._section(parent, "Формат мини-плеера и быстрая позиция", card, fg)
+        st_row = tk.Frame(s1, bg=card)
+        st_row.pack(fill="x")
         self._style_var = tk.StringVar(value=cfg.get("style", "compact"))
-        for code, label in STYLE_MODES:
+        for code, label in [
+            ("compact", "Компактный"),
+            ("mini", "Мини-пилюля"),
+            ("hud", "HUD-плашка"),
+        ]:
             tk.Radiobutton(
-                s1, text=label, variable=self._style_var, value=code,
+                st_row, text=label, variable=self._style_var, value=code,
                 bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 9), highlightthickness=0, bd=0, command=self._apply_look,
-            ).pack(anchor="w", pady=1)
+                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_look,
+            ).pack(side="left", padx=(0, 10))
+
+        pos_row = tk.Frame(s1, bg=card)
+        pos_row.pack(fill="x", pady=(4, 0))
+        tk.Label(pos_row, text="Позиция:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left", padx=(0, 6))
+        for pcode, plbl in POSITION_PRESETS:
+            pb = tk.Label(
+                pos_row, text=plbl, bg=bg2, fg=fg, font=("Segoe UI", 8),
+                padx=6, pady=2, cursor="hand2",
+            )
+            pb.pack(side="left", padx=(0, 4))
+            pb.bind("<Button-1>", lambda e, c=pcode: self.app.apply_position_preset(c))
 
         s2 = self._section(parent, "Фон, обои и цвет акцента", card, fg)
         sw_row = tk.Frame(s2, bg=card)
-        sw_row.pack(fill="x", pady=(0, 5))
-        tk.Label(sw_row, text="Акцент:", bg=card, fg=dim, font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
+        sw_row.pack(fill="x", pady=(0, 4))
+        tk.Label(sw_row, text="Акцент:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
         self._swatches = {}
         is_cham = bool(cfg.get("chameleon", True))
         for name, hex_c in ACCENT_PRESETS:
-            c = tk.Canvas(sw_row, width=21, height=21, bg=card, highlightthickness=0, cursor="hand2")
+            c = tk.Canvas(sw_row, width=20, height=20, bg=card, highlightthickness=0, cursor="hand2")
             c.pack(side="left", padx=2)
             ring = "#ffffff" if (not is_cham and hex_c.lower() == cfg.get("accent", "").lower()) else card
-            c.create_oval(2, 2, 19, 19, fill=hex_c, outline=ring, width=2, tags="dot")
+            c.create_oval(2, 2, 18, 18, fill=hex_c, outline=ring, width=2, tags="dot")
             c.bind("<Button-1>", lambda e, hc=hex_c: self._pick_accent(hc, card))
             self._swatches[hex_c.lower()] = c
 
@@ -1678,8 +1901,8 @@ class SettingsDialog:
         self._cham_btn.bind("<Button-1>", lambda e: self._enable_chameleon(card))
 
         bg_row = tk.Frame(s2, bg=card)
-        bg_row.pack(fill="x", pady=(0, 4))
-        tk.Label(bg_row, text="Фон:", bg=card, fg=dim, font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
+        bg_row.pack(fill="x", pady=(0, 3))
+        tk.Label(bg_row, text="Фон:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
         self._bg_var = tk.StringVar(value=cfg.get("bg_theme", "Обои"))
         for name, _, _ in BG_PRESETS:
             tk.Radiobutton(
@@ -1689,8 +1912,8 @@ class SettingsDialog:
             ).pack(side="left", padx=(0, 6))
 
         wp_row = tk.Frame(s2, bg=card)
-        wp_row.pack(fill="x", pady=(0, 4))
-        tk.Label(wp_row, text="Картинка:", bg=card, fg=dim, font=("Segoe UI", 8), width=9, anchor="w").pack(side="left")
+        wp_row.pack(fill="x", pady=(0, 3))
+        tk.Label(wp_row, text="Картинка:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
         wp_pick = tk.Label(wp_row, text="Свои обои…", bg=bg2, fg=fg, font=("Segoe UI", 8),
                            padx=8, pady=2, cursor="hand2")
         wp_pick.pack(side="left", padx=(0, 6))
@@ -1702,7 +1925,7 @@ class SettingsDialog:
 
         fnt_row = tk.Frame(s2, bg=card)
         fnt_row.pack(fill="x")
-        tk.Label(fnt_row, text="Шрифт:", bg=card, fg=dim, font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
+        tk.Label(fnt_row, text="Шрифт:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
         self._font_var = tk.StringVar(value=cfg.get("font_mode", "minecraft"))
         for code, lbl in [("minecraft", "Minecraft (пиксельный)"), ("modern", "Стандартный")]:
             tk.Radiobutton(
@@ -1711,21 +1934,63 @@ class SettingsDialog:
                 font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_look,
             ).pack(side="left", padx=(0, 10))
 
-        s3 = self._section(parent, "Прозрачность и всплытие", card, fg)
+        s_widgets = self._section(parent, "Виджеты на карточке (любую функцию можно отключить)", card, fg)
+        wg_grid = tk.Frame(s_widgets, bg=card)
+        wg_grid.pack(fill="x")
+        wg_grid.columnconfigure(0, weight=1)
+        wg_grid.columnconfigure(1, weight=1)
+
+        self._clock_var = tk.BooleanVar(value=bool(cfg.get("show_clock", True)))
+        tk.Checkbutton(
+            wg_grid, text="Реальное время (часы)",
+            variable=self._clock_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0,
+            command=lambda: self.app.set_show_clock(self._clock_var.get(), notify=False),
+        ).grid(row=0, column=0, sticky="w", pady=1)
+
+        self._eq_var = tk.BooleanVar(value=bool(cfg.get("show_eq", True)))
+        tk.Checkbutton(
+            wg_grid, text="Живой эквалайзер в такт музыке",
+            variable=self._eq_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0,
+            command=lambda: self.app.set_show_eq(self._eq_var.get(), notify=False),
+        ).grid(row=0, column=1, sticky="w", pady=1)
+
+        self._lyrics_var = tk.BooleanVar(value=bool(cfg.get("show_lyrics", True)))
+        tk.Checkbutton(
+            wg_grid, text="Караоке-строка текста песни",
+            variable=self._lyrics_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0,
+            command=lambda: self.app.set_show_lyrics(self._lyrics_var.get(), notify=False),
+        ).grid(row=1, column=0, sticky="w", pady=1)
+
+        self._hist_var = tk.BooleanVar(value=bool(cfg.get("history_enabled", True)))
+        tk.Checkbutton(
+            wg_grid, text="История треков по клику обложки",
+            variable=self._hist_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0,
+            command=lambda: self.app.set_history_enabled(self._hist_var.get(), notify=False),
+        ).grid(row=1, column=1, sticky="w", pady=1)
+
+        s3 = self._section(parent, "Прозрачность, магнит краёв и всплытие", card, fg)
         r_alpha = tk.Frame(s3, bg=card)
-        r_alpha.pack(fill="x", pady=1)
-        tk.Label(r_alpha, text="Непрозрачность:", bg=card, fg=dim, font=("Segoe UI", 9), width=18, anchor="w").pack(side="left")
+        r_alpha.pack(fill="x", pady=0)
+        tk.Label(r_alpha, text="Непрозрачность:", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
         self._alpha_scale = tk.Scale(
             r_alpha, from_=45, to=100, orient="horizontal", bg=card, fg=fg,
-            troughcolor=bg2, highlightthickness=0, bd=0, showvalue=True, length=200,
+            troughcolor=bg2, highlightthickness=0, bd=0, showvalue=True, length=210,
             command=lambda v: self._on_alpha_slide(int(v)),
         )
         self._alpha_scale.set(int(round(cfg.get("alpha", 0.93) * 100)))
         self._alpha_scale.pack(side="right")
 
         r_step = tk.Frame(s3, bg=card)
-        r_step.pack(fill="x", pady=2)
-        tk.Label(r_step, text="Шаг громкости:", bg=card, fg=dim, font=("Segoe UI", 9), width=18, anchor="w").pack(side="left")
+        r_step.pack(fill="x", pady=1)
+        tk.Label(r_step, text="Шаг громкости:", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
         self._step_var = tk.IntVar(value=int(cfg.get("volume_step", 5)))
         for st in (2, 5, 10):
             tk.Radiobutton(
@@ -1735,8 +2000,8 @@ class SettingsDialog:
             ).pack(side="left", padx=(0, 8))
 
         r_flash = tk.Frame(s3, bg=card)
-        r_flash.pack(fill="x", pady=2)
-        tk.Label(r_flash, text="Всплытие (скрытый):", bg=card, fg=dim, font=("Segoe UI", 9), width=18, anchor="w").pack(side="left")
+        r_flash.pack(fill="x", pady=1)
+        tk.Label(r_flash, text="Всплытие (скрытый):", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
         self._flash_var = tk.DoubleVar(value=float(cfg.get("flash_seconds", 2.5)))
         for val, lbl in [(0.0, "Выкл"), (1.5, "1.5 с"), (2.5, "2.5 с"), (4.0, "4 с")]:
             tk.Radiobutton(
@@ -1745,64 +2010,106 @@ class SettingsDialog:
                 font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_behavior,
             ).pack(side="left", padx=(0, 6))
 
-        self._clock_var = tk.BooleanVar(value=bool(cfg.get("show_clock", True)))
+        bh_row = tk.Frame(s3, bg=card)
+        bh_row.pack(fill="x", pady=(2, 0))
+        self._snap_var = tk.BooleanVar(value=bool(cfg.get("snap_edges", True)))
         tk.Checkbutton(
-            s3, text="Показывать реальное время (часы) в плеере",
-            variable=self._clock_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_show_clock(self._clock_var.get(), notify=False),
-        ).pack(anchor="w", pady=(2, 0))
+            bh_row, text="Примагничивать к краям экрана",
+            variable=self._snap_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0, command=self._apply_behavior,
+        ).pack(side="left", padx=(0, 14))
 
         self._lock_var = tk.BooleanVar(value=bool(cfg.get("locked", False)))
         tk.Checkbutton(
-            s3, text="Закрепить позицию на экране (не двигать мышкой)",
+            bh_row, text="Закрепить позицию",
             variable=self._lock_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
             highlightthickness=0, bd=0, command=self._apply_behavior,
-        ).pack(anchor="w", pady=(1, 0))
+        ).pack(side="left")
 
     # ---- Вкладка 2: Dota 2 и фишки
     def _build_dota_tab(self, parent, card, bg2, fg, dim, acc):
         cfg = self.app.cfg
 
-        s1 = self._section(parent, "Призрачный режим (пропуск кликов сквозь плеер)", card, fg)
+        s1 = self._section(parent, "Призрачный режим и Уворот от курсора (скролл камеры в Доте)", card, fg)
         self._ghost_var = tk.BooleanVar(value=bool(cfg.get("click_through", False)))
         tk.Checkbutton(
-            s1, text="Пропускать клики мыши сквозь плеер прямо в игру",
+            s1, text="Призрачный режим: всегда пропускать клики сквозь плеер (Ctrl = клик)",
             variable=self._ghost_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
             highlightthickness=0, bd=0,
             command=lambda: self.app.set_click_through(self._ghost_var.get()),
         ).pack(anchor="w")
-        tk.Label(
-            s1,
-            text="Подсказка: зажми Ctrl, чтобы временно кликнуть по кнопкам или перемотать трек!",
-            bg=card, fg=dim, font=("Segoe UI", 8),
+
+        self._dodge_var = tk.BooleanVar(value=bool(cfg.get("dodge_enabled", True)))
+        tk.Checkbutton(
+            s1, text="Уворот от курсора: прозрачность 15% + пропуск кликов при наведении мыши",
+            variable=self._dodge_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0, command=self._save_dota_tab,
         ).pack(anchor="w", pady=(2, 0))
+
+        dg_row = tk.Frame(s1, bg=card)
+        dg_row.pack(fill="x", pady=(1, 0))
+        tk.Label(dg_row, text="Где работает уворот:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left")
+        self._dodge_mode_var = tk.StringVar(value=cfg.get("dodge_mode", "dota"))
+        for dm_code, dm_lbl in [("dota", "Только в окне Dota 2"), ("always", "Всегда (Ctrl = клик)")]:
+            tk.Radiobutton(
+                dg_row, text=dm_lbl, variable=self._dodge_mode_var, value=dm_code,
+                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
+                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._save_dota_tab,
+            ).pack(side="left", padx=(8, 0))
+
+        s_tm = self._section(parent, "Таймеры объектов матча Dota 2 (через GSI)", card, fg)
+        self._gtimers_var = tk.BooleanVar(value=bool(cfg.get("gsi_timers", True)))
+        tk.Checkbutton(
+            s_tm, text="Напоминать тостом на карточке за 15–20 сек до появления объектов",
+            variable=self._gtimers_var, bg=card, fg=fg, selectcolor=bg2,
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+            highlightthickness=0, bd=0, command=self._save_dota_tab,
+        ).pack(anchor="w")
+
+        tm_row = tk.Frame(s_tm, bg=card)
+        tm_row.pack(fill="x", pady=(2, 0))
+        self._tm_lotus_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_lotus", True)))
+        self._tm_wisdom_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_wisdom", True)))
+        self._tm_torm_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_tormentor", True)))
+        self._tm_power_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_power", False)))
+        for var, txt in [
+            (self._tm_lotus_var, "Лотос (3:00)"),
+            (self._tm_wisdom_var, "Мудрость (7:00)"),
+            (self._tm_torm_var, "Торментор (20:00)"),
+            (self._tm_power_var, "Руна реки (2:00)"),
+        ]:
+            tk.Checkbutton(
+                tm_row, text=txt, variable=var, bg=card, fg=fg, selectcolor=bg2,
+                activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
+                highlightthickness=0, bd=0, command=self._save_dota_tab,
+            ).pack(side="left", padx=(0, 8))
 
         s2 = self._section(parent, "Авто-приглушение музыки при разговоре в войс (Push-to-Talk)", card, fg)
         self._ptt_var = tk.BooleanVar(value=bool(cfg.get("ptt_enabled", False)))
         tk.Checkbutton(
             s2, text="Плавно убавлять музыку, пока зажата твоя кнопка войса",
             variable=self._ptt_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
             highlightthickness=0, bd=0, command=self._save_dota_tab,
         ).pack(anchor="w")
 
         ptt_row = tk.Frame(s2, bg=card)
-        ptt_row.pack(fill="x", pady=(4, 2))
+        ptt_row.pack(fill="x", pady=(3, 2))
         tk.Label(ptt_row, text="Кнопка войса (клавиша или Mouse4/5):", bg=card, fg=dim,
                  font=("Segoe UI", 8)).pack(side="left")
         self._ptt_btn = tk.Label(
             ptt_row, text=format_vk_single(cfg.get("ptt_vk", 0x05)),
-            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), width=20, pady=3, cursor="hand2",
+            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), width=20, pady=2, cursor="hand2",
         )
         self._ptt_btn.pack(side="right")
         self._ptt_btn.bind("<Button-1>", lambda e: self._start_ptt_rec(acc, bg2, fg))
 
         duck_row = tk.Frame(s2, bg=card)
-        duck_row.pack(fill="x", pady=(2, 0))
+        duck_row.pack(fill="x", pady=(1, 0))
         tk.Label(duck_row, text="Приглушать до:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left")
         self._duck_var = tk.IntVar(value=int(cfg.get("ptt_duck_pct", 25)))
         for pct, lbl in [(15, "15% (сильно)"), (25, "25% (в 4 раза)"), (45, "45% (слегка)")]:
@@ -1817,12 +2124,12 @@ class SettingsDialog:
         tk.Checkbutton(
             s3, text="Авто-громкость по состоянию матча (меню/таверна громче, в бою тише)",
             variable=self._gsi_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
+            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
             highlightthickness=0, bd=0, command=self._save_dota_tab,
         ).pack(anchor="w")
 
         r_chill = tk.Frame(s3, bg=card)
-        r_chill.pack(fill="x", pady=1)
+        r_chill.pack(fill="x", pady=0)
         tk.Label(r_chill, text="Меню / Пауза / Таверна (смерть):", bg=card, fg=dim,
                  font=("Segoe UI", 8), width=28, anchor="w").pack(side="left")
         self._chill_scale = tk.Scale(
@@ -1898,6 +2205,13 @@ class SettingsDialog:
             )
 
     def _save_dota_tab(self):
+        self.app.cfg["dodge_enabled"] = bool(self._dodge_var.get())
+        self.app.cfg["dodge_mode"] = self._dodge_mode_var.get()
+        self.app.cfg["gsi_timers"] = bool(self._gtimers_var.get())
+        self.app.cfg["gsi_timer_lotus"] = bool(self._tm_lotus_var.get())
+        self.app.cfg["gsi_timer_wisdom"] = bool(self._tm_wisdom_var.get())
+        self.app.cfg["gsi_timer_tormentor"] = bool(self._tm_torm_var.get())
+        self.app.cfg["gsi_timer_power"] = bool(self._tm_power_var.get())
         self.app.cfg["ptt_enabled"] = bool(self._ptt_var.get())
         self.app.cfg["ptt_duck_pct"] = int(self._duck_var.get())
         self.app.cfg["gsi_enabled"] = bool(self._gsi_var.get())
@@ -1952,6 +2266,8 @@ class SettingsDialog:
         self.app.cfg["volume_step"] = int(self._step_var.get())
         self.app.cfg["flash_seconds"] = float(self._flash_var.get())
         self.app.cfg["locked"] = bool(self._lock_var.get())
+        if hasattr(self, "_snap_var"):
+            self.app.cfg["snap_edges"] = bool(self._snap_var.get())
         save_config(self.app.cfg)
 
     # ---- Вкладка 3: Горячие клавиши
@@ -2361,6 +2677,15 @@ class Overlay:
         self.ptt_release_ts = 0.0
         self.gsi_state = "inactive"
         self._ghost_applied = False
+        self._dodge_active = False
+        self._shown_alpha = float(self.cfg.get("alpha", 0.93))
+        self._eq_heights = [2.0, 2.0, 2.0, 2.0]
+        self._cur_lyrics = []
+        self._lyrics_track_key = None
+        self._last_lyric_shown = None
+        self.history_win = None
+        raw_hist = self.cfg.get("recent_tracks", [])
+        self.track_history = list(raw_hist[:15]) if isinstance(raw_hist, list) else []
 
         # Таймлайн и перемотка + ползунок громкости
         self.progress = 0.0
@@ -2457,7 +2782,10 @@ class Overlay:
         self.volume.set_target(None, self.cfg.get("music_source", "auto"))
         self.media = MediaWatcher(self.q, self.cfg.get("music_source", "auto"))
         self.hotkeys = HotkeyManager(self.q, self.cfg["hotkeys"])
-        self.gsi = DotaGSIServer(lambda st: self.q.put(("gsi", st)))
+        self.gsi = DotaGSIServer(
+            lambda st: self.q.put(("gsi", st)),
+            on_clock_event=lambda kind, msg: self.q.put(("gsi_timer", (kind, msg))),
+        )
 
         threading.Thread(target=launch_companion_apps, args=(self.cfg, autostart), daemon=True).start()
         threading.Thread(target=self._watch_wake_event, daemon=True).start()
@@ -2516,6 +2844,65 @@ class Overlay:
         if notify:
             self._show_toast("Часы в плеере ВКЛ" if enabled else "Часы в плеере ВЫКЛ")
 
+    def set_show_eq(self, enabled, notify=True):
+        self.cfg["show_eq"] = bool(enabled)
+        save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_eq_var"):
+            dlg._eq_var.set(bool(enabled))
+        if self.volume is not None and not enabled:
+            self.volume.set_meter_active(False)
+        self.rebuild_ui()
+        if notify:
+            self._show_toast("Эквалайзер ВКЛ" if enabled else "Эквалайзер ВЫКЛ")
+
+    def set_show_lyrics(self, enabled, notify=True):
+        self.cfg["show_lyrics"] = bool(enabled)
+        save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_lyrics_var"):
+            dlg._lyrics_var.set(bool(enabled))
+        self._last_lyric_shown = None
+        if enabled and self.last_track and not self._cur_lyrics:
+            self._start_lyrics_fetch(self.last_track)
+        if not self._toast_active and not self._prog_hover:
+            self._refresh_subtitle_line()
+        if notify:
+            self._show_toast("Караоке-текст ВКЛ" if enabled else "Караоке-текст ВЫКЛ")
+
+    def set_history_enabled(self, enabled, notify=True):
+        self.cfg["history_enabled"] = bool(enabled)
+        save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_hist_var"):
+            dlg._hist_var.set(bool(enabled))
+        if not enabled:
+            self._close_history_popup()
+        if notify:
+            self._show_toast("История по обложке ВКЛ" if enabled else "История по обложке ВЫКЛ")
+
+    def apply_position_preset(self, code):
+        sw = max(640, self.root.winfo_screenwidth())
+        sh = max(480, self.root.winfo_screenheight())
+        if code == "top_left":
+            nx, ny = 18, 18
+        elif code == "dota_score":
+            nx, ny = max(16, sw // 2 - self.card_w - 236), 8
+        elif code == "top_right":
+            nx, ny = sw - self.card_w - 18, 18
+        elif code == "above_minimap":
+            nx, ny = 10, sh - self.card_h - int(sh * 0.255)
+        elif code == "bottom_right":
+            nx, ny = sw - self.card_w - 16, sh - self.card_h - int(sh * 0.215)
+        else:
+            return
+        self.base_x, self.base_y = self._clamp_to_screen(nx, ny)
+        self.cfg["x"], self.cfg["y"] = self.base_x, self.base_y
+        save_config(self.cfg)
+        self.root.geometry(f"{self.card_w}x{self.card_h}+{self.base_x}+{self.base_y}")
+        if self.history_win and self.history_win.winfo_exists():
+            self._reposition_history_popup()
+
     def set_music_source(self, mode):
         self.cfg["music_source"] = mode
         save_config(self.cfg)
@@ -2526,12 +2913,12 @@ class Overlay:
     def _card_dims(self):
         st = self.cfg.get("style", "compact")
         if st == "compact":
-            return 256, 78, 44
+            return 268, 80, 46
         if st == "mini":
-            return 236, 48, 30
+            return 248, 50, 32
         if self.cfg.get("show_clock", True):
-            return 224, 50, 32
-        return 206, 50, 32
+            return 236, 52, 34
+        return 216, 52, 34
 
     def _player_font(self, size, bold=False):
         if self.cfg.get("font_mode", "minecraft") == "minecraft" and self.has_monocraft:
@@ -2695,6 +3082,7 @@ class Overlay:
         self._update_play_icon()
         self._update_heart_icon()
         self._update_clock_visuals()
+        self._update_eq_colors()
         self._draw_progress_bar()
         self._last_vol_sig = None
         self._render_vol_slider()
@@ -2788,97 +3176,108 @@ class Overlay:
         self._clock_hover_on = False
         self._last_clock_str = None
         self._clock_font = self._player_font(7, bold=False)
+        self.id_eq_bars = []
+        self._eq_base_y = 21
+        self._eq_max_h = 10
+        self._eq_xs = []
         self.vol_x0, self.vol_w, self.vol_y0 = 0, 0, 0
 
         show_clk = bool(self.cfg.get("show_clock", True))
         clk_sec = bool(self.cfg.get("clock_seconds", False))
+        show_eq = bool(self.cfg.get("show_eq", True))
         idle_sub = "ЯМ / Spotify / ВК / YTM / SC"
 
         if style == "compact":
             self._artist_font = self._player_font(7, bold=False)
             self._vol_font = self._player_font(7, bold=False)
-            self._title_max_px = 144
-            self._artist_max_px = (114 if clk_sec else 132) if show_clk else 180
+            self._title_max_px = 138 if show_eq else 154
+            self._artist_max_px = (124 if clk_sec else 142) if show_clk else 190
 
-            self.id_cover = c.create_image(9, 7, anchor="nw", image=self._img_refs["cover"], tags=("drag",))
+            self.id_cover = c.create_image(9, 7, anchor="nw", image=self._img_refs["cover"], tags=("drag", "cover_hit"))
             # Переключаемое время под обложкой (клик: прошло → осталось → длительность)
             self.id_time_txt, self.id_time_sh = self._create_shadow_text(
-                31, 59, "--:--", self._vol_font, dim, anchor="center", tag="time_toggle"
+                32, 61, "--:--", self._vol_font, dim, anchor="center", tag="time_toggle"
             )
             c.tag_bind("time_toggle", "<Button-1>", self._cycle_time_mode)
             c.tag_bind("time_toggle", "<Enter>", lambda e: self._time_hover(True))
             c.tag_bind("time_toggle", "<Leave>", lambda e: self._time_hover(False))
-            self.id_title_img = c.create_image(66, 8, anchor="nw", tags=("drag",))
+            self.id_title_img = c.create_image(68, 8, anchor="nw", tags=("drag",))
             self.id_artist, self.id_artist_sh = self._create_shadow_text(
-                66, 25, self._fit_text(idle_sub, self._artist_font, self._artist_max_px),
+                68, 26, self._fit_text(idle_sub, self._artist_font, self._artist_max_px),
                 self._artist_font, dim, anchor="nw"
             )
+            if show_eq:
+                self._add_eq_items(x_left=211, y_bottom=21, max_h=10)
             if show_clk:
-                self._add_clock_items(248, 30, 10)
-            self.id_heart = self._add_heart_item(223, 16, 13, wp)
-            self.id_gear = self._add_gear_item(241, 16, 14, acc, wp)
+                self._add_clock_items(260, 31, 10)
+            self.id_heart = self._add_heart_item(235, 16, 13, wp)
+            self.id_gear = self._add_gear_item(253, 16, 14, acc, wp)
 
-            yc = 50
-            self.id_prev = self._add_skip_item(75, yc, "prev", 20, bg2, fg, acc, wp)
-            self.id_play = self._add_play_item(100, yc, 24)
-            self.id_next = self._add_skip_item(125, yc, "next", 20, bg2, fg, acc, wp)
+            yc = 52
+            self.id_prev = self._add_skip_item(77, yc, "prev", 20, bg2, fg, acc, wp)
+            self.id_play = self._add_play_item(103, yc, 24)
+            self.id_next = self._add_skip_item(129, yc, "next", 20, bg2, fg, acc, wp)
 
-            self.id_vol_icon = c.create_image(148, yc, anchor="center")
+            self.id_vol_icon = c.create_image(153, yc, anchor="center")
             c.tag_bind(self.id_vol_icon, "<Button-1>", lambda e: self._action("mute"))
 
-            self.vol_x0, self.vol_w, self.vol_y0 = 160, 50, yc - 2
+            self.vol_x0, self.vol_w, self.vol_y0 = 166, 54, yc - 2
             self.id_vol_img = c.create_image(self.vol_x0 - 5, yc, anchor="w")
             self.id_vol_track = self.id_vol_img
             self._last_vol_sig = None
 
             self.id_vol_txt, self.id_vol_sh = self._create_shadow_text(
-                248, yc, "--%", self._vol_font, dim, anchor="e"
+                260, yc, "--%", self._vol_font, dim, anchor="e"
             )
 
         elif style == "mini":
             self._artist_font = self._player_font(7, bold=False)
-            self._title_max_px = 100
-            self._artist_max_px = 100
+            self._title_max_px = 92 if show_eq else 108
+            self._artist_max_px = 108
 
-            self.id_cover = c.create_image(7, 5, anchor="nw", image=self._img_refs["cover"], tags=("drag",))
-            self.id_title_img = c.create_image(44, 5, anchor="nw", tags=("drag",))
+            self.id_cover = c.create_image(7, 5, anchor="nw", image=self._img_refs["cover"], tags=("drag", "cover_hit"))
+            self.id_title_img = c.create_image(46, 6, anchor="nw", tags=("drag",))
+            if show_eq:
+                self._add_eq_items(x_left=142, y_bottom=19, max_h=9)
             self.id_artist, self.id_artist_sh = self._create_shadow_text(
-                44, 21, "Ожидание…", self._artist_font, dim, anchor="nw"
+                46, 23, "Ожидание…", self._artist_font, dim, anchor="nw"
             )
-            yc = 15 if show_clk else 20
+            yc = 16 if show_clk else 21
             skip_sz = 17 if show_clk else 18
             play_sz = 20 if show_clk else 22
-            self.id_heart = self._add_heart_item(154, yc, 12, wp)
-            self.id_prev = self._add_skip_item(171, yc, "prev", skip_sz, bg2, fg, acc, wp)
-            self.id_play = self._add_play_item(191, yc, play_sz)
-            self.id_next = self._add_skip_item(211, yc, "next", skip_sz, bg2, fg, acc, wp)
-            self.id_gear = self._add_gear_item(226, yc, 13, acc, wp)
+            self.id_heart = self._add_heart_item(165, yc, 12, wp)
+            self.id_prev = self._add_skip_item(182, yc, "prev", skip_sz, bg2, fg, acc, wp)
+            self.id_play = self._add_play_item(202, yc, play_sz)
+            self.id_next = self._add_skip_item(222, yc, "next", skip_sz, bg2, fg, acc, wp)
+            self.id_gear = self._add_gear_item(238, yc, 13, acc, wp)
             if show_clk:
-                self._add_clock_items(230, 33, 9)
+                self._add_clock_items(242, 35, 9)
 
         else:  # hud
             self._artist_font = self._player_font(7, bold=False)
             self._vol_font = self._player_font(7, bold=True)
             if show_clk:
-                self._title_max_px = 132
-                self._artist_max_px = 70 if clk_sec else 86
-                hx, gx, vx = 194, 210, 216
+                self._title_max_px = 126 if show_eq else 142
+                self._artist_max_px = 80 if clk_sec else 96
+                eq_x, hx, gx, vx, clk_x = 180, 206, 222, 228, 194
             else:
-                self._title_max_px = 114
-                self._artist_max_px = 108
-                hx, gx, vx = 178, 194, 198
+                self._title_max_px = 106 if show_eq else 122
+                self._artist_max_px = 116
+                eq_x, hx, gx, vx, clk_x = 160, 186, 202, 208, 194
 
-            self.id_cover = c.create_image(8, 5, anchor="nw", image=self._img_refs["cover"], tags=("drag",))
-            self.id_title_img = c.create_image(47, 5, anchor="nw", tags=("drag",))
-            self.id_heart = self._add_heart_item(hx, 12, 12, wp)
-            self.id_gear = self._add_gear_item(gx, 12, 13, acc, wp)
+            self.id_cover = c.create_image(8, 5, anchor="nw", image=self._img_refs["cover"], tags=("drag", "cover_hit"))
+            self.id_title_img = c.create_image(49, 6, anchor="nw", tags=("drag",))
+            if show_eq:
+                self._add_eq_items(x_left=eq_x, y_bottom=18, max_h=9)
+            self.id_heart = self._add_heart_item(hx, 13, 12, wp)
+            self.id_gear = self._add_gear_item(gx, 13, 13, acc, wp)
             self.id_artist, self.id_artist_sh = self._create_shadow_text(
-                47, 23, "Ожидание…", self._artist_font, dim, anchor="nw"
+                49, 24, "Ожидание…", self._artist_font, dim, anchor="nw"
             )
             if show_clk:
-                self._add_clock_items(182, 29, 9)
+                self._add_clock_items(clk_x, 30, 9)
             self.id_vol_txt, self.id_vol_sh = self._create_shadow_text(
-                vx, 29, "--%", self._vol_font, acc, anchor="e"
+                vx, 30, "--%", self._vol_font, acc, anchor="e"
             )
 
         self._set_raw_title(self.raw_title)
@@ -3068,9 +3467,9 @@ class Overlay:
         save_config(self.cfg)
         st = self.cfg.get("style", "compact")
         if st == "compact":
-            self._artist_max_px = 114 if sec else 132
+            self._artist_max_px = 124 if sec else 142
         elif st == "hud":
-            self._artist_max_px = 70 if sec else 86
+            self._artist_max_px = 80 if sec else 96
         self._update_clock_label(force=True)
         self._show_toast("Часы: ЧЧ:ММ:СС" if sec else "Часы: ЧЧ:ММ")
 
@@ -3079,6 +3478,66 @@ class Overlay:
         self._update_clock_visuals()
         if self.canvas:
             self.canvas.configure(cursor="hand2" if on else "")
+
+    # ---- Живой пиксельный эквалайзер (WASAPI Peak Meter активного музыкального плеера)
+    def _add_eq_items(self, x_left, y_bottom, max_h=10):
+        self.id_eq_bars = []
+        self._eq_base_y = y_bottom
+        self._eq_max_h = max_h
+        self._eq_xs = []
+        acc = self.current_accent()
+        for i in range(4):
+            bx = x_left + i * 3
+            self._eq_xs.append(bx)
+            bid = self.canvas.create_rectangle(
+                bx, y_bottom - 2, bx + 2, y_bottom, fill=acc, width=0, tags=("drag",)
+            )
+            self.id_eq_bars.append(bid)
+
+    def _update_eq_colors(self):
+        if not self.id_eq_bars or not self.canvas:
+            return
+        acc = self.current_accent()
+        col = "#6d7085" if self.muted else acc
+        for bid in self.id_eq_bars:
+            self.canvas.itemconfigure(bid, fill=col)
+
+    def _step_eq_bars(self, now, dt):
+        want_meter = bool(
+            self.shown and self.playing and not self.muted and self.cfg.get("show_eq", True)
+        )
+        if self.volume is not None:
+            self.volume.set_meter_active(want_meter)
+        if not self.id_eq_bars or not self.canvas:
+            return False
+
+        raw_pk = self.volume.get_live_peak() if (want_meter and self.volume is not None) else 0.0
+        # Если плеер играет, но WASAPI-пик ещё не прогрелся, даём лёгкое дыхание, иначе — реальный бит!
+        energy = min(1.0, (raw_pk * 2.35) ** 0.68) if raw_pk > 0.004 else (0.18 if want_meter else 0.0)
+        yb = self._eq_base_y
+        mh = self._eq_max_h
+        moving = False
+        phases = (0.0, 1.85, 0.92, 2.75)
+        freqs = (8.8, 12.4, 10.2, 14.1)
+        weights = (0.88, 1.00, 0.94, 0.78)
+        for i, bid in enumerate(self.id_eq_bars):
+            if energy <= 0.005:
+                target_h = 2.0
+            else:
+                wave = 0.52 + 0.48 * math.sin(now * freqs[i] + phases[i])
+                target_h = 2.0 + (mh - 2.0) * min(1.0, energy * weights[i] * (0.48 + 0.68 * wave))
+            cur_h = self._eq_heights[i]
+            spd = 22.0 if target_h > cur_h else 11.5
+            nh = cur_h + (target_h - cur_h) * (1.0 - math.exp(-dt * spd))
+            if abs(target_h - nh) > 0.08:
+                moving = True
+            else:
+                nh = target_h
+            self._eq_heights[i] = nh
+            bx = self._eq_xs[i]
+            ih = max(2, int(round(nh)))
+            self.canvas.coords(bid, bx, yb - ih, bx + 2, yb)
+        return moving or want_meter
 
     def _preview_seek_time(self, ratio):
         if self.duration <= 0:
@@ -3341,15 +3800,27 @@ class Overlay:
         m = tk.Menu(self.root, tearoff=0, bg=bg, fg=fg, activebackground=bg2,
                     activeforeground=acc, bd=0, font=("Segoe UI", 9))
         m.add_command(label="⚙  Настройки…", command=self.settings_dlg.open)
+        m.add_command(label="🕘 История треков…", command=self.toggle_history_popup)
         m.add_command(label="♥  Лайк треку", command=lambda: self._action("like"))
         m.add_command(label="📋 Скопировать название трека", command=lambda: self._action("copy_track"))
         m.add_separator()
         ghost_lbl = "✓ Призрачный режим (клики сквозь)" if self.cfg.get("click_through") else "Призрачный режим (клики сквозь)"
         m.add_command(label=ghost_lbl, command=lambda: self.set_click_through(not self.cfg.get("click_through")))
-        clk_lbl = "✓ Показывать реальное время" if self.cfg.get("show_clock", True) else "Показывать реальное время"
+        dodge_lbl = "✓ Уворот от курсора (в Доте)" if self.cfg.get("dodge_enabled", True) else "Уворот от курсора (в Доте)"
+        m.add_command(label=dodge_lbl, command=self._toggle_dodge_quick)
+        clk_lbl = "✓ Реальное время (часы)" if self.cfg.get("show_clock", True) else "Реальное время (часы)"
         m.add_command(label=clk_lbl, command=lambda: self.set_show_clock(not self.cfg.get("show_clock", True)))
+        eq_lbl = "✓ Живой эквалайзер" if self.cfg.get("show_eq", True) else "Живой эквалайзер"
+        m.add_command(label=eq_lbl, command=lambda: self.set_show_eq(not self.cfg.get("show_eq", True)))
+        lyr_lbl = "✓ Караоке-текст песни" if self.cfg.get("show_lyrics", True) else "Караоке-текст песни"
+        m.add_command(label=lyr_lbl, command=lambda: self.set_show_lyrics(not self.cfg.get("show_lyrics", True)))
         lock_lbl = "✓ Позиция закреплена" if self.cfg.get("locked") else "Закрепить позицию"
         m.add_command(label=lock_lbl, command=self._toggle_lock)
+
+        pos_menu = tk.Menu(m, tearoff=0, bg=bg, fg=fg, activebackground=bg2, activeforeground=acc, bd=0, font=("Segoe UI", 9))
+        for pcode, plbl in POSITION_PRESETS:
+            pos_menu.add_command(label=plbl, command=lambda c=pcode: self.apply_position_preset(c))
+        m.add_cascade(label="📍 Быстрая позиция на экране", menu=pos_menu)
         m.add_separator()
         for code, lbl in SOURCE_MODES:
             mark = "• " if self.cfg.get("music_source", "auto") == code else "   "
@@ -3394,6 +3865,15 @@ class Overlay:
         self.cfg["locked"] = not self.cfg.get("locked", False)
         save_config(self.cfg)
 
+    def _toggle_dodge_quick(self):
+        en = not bool(self.cfg.get("dodge_enabled", True))
+        self.cfg["dodge_enabled"] = en
+        save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_dodge_var"):
+            dlg._dodge_var.set(en)
+        self._show_toast("Уворот от курсора ВКЛ" if en else "Уворот от курсора ВЫКЛ")
+
     def _placeholder_pil(self, size, acc):
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         rad = max(5, size // 6)
@@ -3430,19 +3910,48 @@ class Overlay:
         _, bg2 = get_theme_colors(self.cfg)
         apply_win11_corners(hwnd, bg2, small=(self.cfg.get("style") == "mini"))
 
+    def _compute_dodge_wanted(self, ctrl_held):
+        if not self.shown or not self.cfg.get("dodge_enabled", True) or ctrl_held:
+            return False
+        if self._scrubbing or self._vol_dragging:
+            return False
+        if self.history_win and self.history_win.winfo_exists():
+            return False
+        if self.settings_dlg.win and self.settings_dlg.win.winfo_exists():
+            return False
+        if self.cfg.get("dodge_mode", "dota") != "always" and not is_dota_foreground():
+            return False
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return False
+        pad = 6
+        return (self.base_x - pad <= pt.x <= self.base_x + self.card_w + pad) and (
+            self.base_y - pad <= pt.y <= self.base_y + self.card_h + pad
+        )
+
     def _sync_ghost_style(self, force=False):
         ctrl_held = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-        want_transparent = bool(self.cfg.get("click_through", False)) and not ctrl_held
-        if not force and want_transparent == self._ghost_applied:
-            return
-        self._ghost_applied = want_transparent
-        hwnd = self._hwnd()
-        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if want_transparent:
-            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
-        else:
-            new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        dodge_now = self._compute_dodge_wanted(ctrl_held)
+        self._dodge_active = dodge_now
+        want_transparent = (bool(self.cfg.get("click_through", False)) and not ctrl_held) or dodge_now
+        if force or want_transparent != self._ghost_applied:
+            self._ghost_applied = want_transparent
+            hwnd = self._hwnd()
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if want_transparent:
+                new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            else:
+                new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+
+        # Плавное авто-затухание карточки до 14% при увороте от курсора
+        if self.shown and not self.anim_job:
+            goal_a = min(self.alpha, 0.14) if dodge_now else self.alpha
+            if abs(goal_a - self._shown_alpha) > 0.008:
+                self._shown_alpha += (goal_a - self._shown_alpha) * 0.42
+                if abs(goal_a - self._shown_alpha) <= 0.01:
+                    self._shown_alpha = goal_a
+                self.root.attributes("-alpha", max(0.05, self._shown_alpha))
 
     def _raise_top(self):
         user32.SetWindowPos(self._hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
@@ -3531,7 +4040,9 @@ class Overlay:
                 self.anim_job = self.root.after(FPS_MS, step)
             else:
                 self.anim_job = None
+                self._shown_alpha = end_a
                 if not show:
+                    self._close_history_popup()
                     self.root.withdraw()
                     self.root.geometry(f"{self.card_w}x{self.card_h}+{self.base_x}+{self.base_y}")
                     self.shown = False
@@ -3593,12 +4104,197 @@ class Overlay:
     def _restore_artist_after_toast(self):
         self.toast_job = None
         self._toast_active = False
+        self._last_lyric_shown = None
+        self._refresh_subtitle_line()
+
+    # ---- Караоке-строка текста песни (Synced Lyrics) и мини-история треков
+    def _start_lyrics_fetch(self, t):
+        if not t:
+            self._cur_lyrics = []
+            self._lyrics_track_key = None
+            return
+        title = (t.get("title") or "").strip()
+        artist = (t.get("artist") or "").strip()
+        if not title or is_placeholder_media_title(title, artist):
+            self._cur_lyrics = []
+            self._lyrics_track_key = None
+            return
+        tkey = (title.lower(), artist.lower())
+        if tkey == self._lyrics_track_key and self._cur_lyrics:
+            return
+        self._lyrics_track_key = tkey
+        self._cur_lyrics = []
+        self._last_lyric_shown = None
+        if not self.cfg.get("show_lyrics", True):
+            return
+        dur = self.duration
+
+        def worker():
+            lines = fetch_synced_lyrics(title, artist, dur)
+            self.q.put(("lyrics_loaded", (tkey, lines)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_subtitle_line(self):
+        if not self.canvas or self._toast_active or self._prog_hover or self._scrubbing:
+            return
+        if self.cfg.get("show_lyrics", True) and self._cur_lyrics and self.last_track:
+            ln = lookup_lyric_line(self._cur_lyrics, self.pos_sec)
+            if ln:
+                disp = f"♪ {ln}"
+                if disp != self._last_lyric_shown:
+                    self._last_lyric_shown = disp
+                    col = mix_hex(self._fg_color, self.current_accent(), 0.24)
+                    self._set_canvas_text(
+                        self.id_artist, self.id_artist_sh,
+                        self._fit_text(disp, self._artist_font, self._artist_max_px),
+                        col,
+                    )
+                return
         artist = self._default_artist_fallback(self.last_track)
-        self._set_canvas_text(
-            self.id_artist, self.id_artist_sh,
-            self._fit_text(artist, self._artist_font, self._artist_max_px),
-            self._dim_color,
-        )
+        if artist != self._last_lyric_shown:
+            self._last_lyric_shown = artist
+            self._set_canvas_text(
+                self.id_artist, self.id_artist_sh,
+                self._fit_text(artist, self._artist_font, self._artist_max_px),
+                self._dim_color,
+            )
+
+    def _record_track_history(self, t):
+        if not t:
+            return
+        title = (t.get("title") or "").strip()
+        artist = (t.get("artist") or "").strip()
+        if not title or is_placeholder_media_title(title, artist) or is_voice_message_metadata(title, artist):
+            return
+        if self.track_history:
+            top = self.track_history[0]
+            if top.get("title") == title and top.get("artist") == artist:
+                return
+        entry = {
+            "time": time.strftime("%H:%M"),
+            "title": title,
+            "artist": artist,
+            "source": SOURCE_SHORT_NAMES.get(t.get("source", "web"), "Плеер"),
+        }
+        self.track_history.insert(0, entry)
+        self.track_history = self.track_history[:15]
+        self.cfg["recent_tracks"] = self.track_history
+        save_config(self.cfg)
+        if self.history_win and self.history_win.winfo_exists():
+            self._rebuild_history_rows()
+
+    def _close_history_popup(self):
+        if self.history_win and self.history_win.winfo_exists():
+            try:
+                self.history_win.destroy()
+            except Exception:
+                pass
+        self.history_win = None
+
+    def _reposition_history_popup(self):
+        if not (self.history_win and self.history_win.winfo_exists()):
+            return
+        W = max(258, self.card_w)
+        rows = max(1, min(8, len(self.track_history)))
+        H = 32 + rows * 23
+        sh = max(480, self.root.winfo_screenheight())
+        px = self.base_x
+        py = self.base_y + self.card_h + 6
+        if py + H > sh - 16:
+            py = max(8, self.base_y - H - 6)
+        self.history_win.geometry(f"{W}x{H}+{px}+{py}")
+
+    def _rebuild_history_rows(self):
+        if not (self.history_win and self.history_win.winfo_exists() and hasattr(self, "_hist_body")):
+            return
+        for ch in self._hist_body.winfo_children():
+            ch.destroy()
+        bg, bg2 = get_theme_colors(self.cfg)
+        fg = "#f2f3f7"
+        dim = "#9497ab"
+        acc = self.current_accent()
+
+        if not self.track_history:
+            tk.Label(
+                self._hist_body, text="Пока нет сыгранных треков за сессию",
+                bg=bg, fg=dim, font=("Segoe UI", 8), pady=5,
+            ).pack(fill="x", padx=8)
+            self._reposition_history_popup()
+            return
+
+        for it in self.track_history[:8]:
+            row = tk.Frame(self._hist_body, bg=bg, padx=8, pady=2, cursor="hand2")
+            row.pack(fill="x")
+            tm_lbl = tk.Label(row, text=it.get("time", ""), bg=bg, fg=dim, font=("Segoe UI", 7), width=5, anchor="w")
+            tm_lbl.pack(side="left")
+            full = f"{it['artist']} — {it['title']}" if it.get("artist") else it["title"]
+            short = full if len(full) <= 34 else (full[:33].rstrip() + "…")
+            tx_lbl = tk.Label(row, text=short, bg=bg, fg=fg, font=("Segoe UI", 8), anchor="w")
+            tx_lbl.pack(side="left", fill="x", expand=True)
+
+            def copy_it(e=None, text=full):
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(text)
+                    self.root.update_idletasks()
+                    self._show_toast("✓ Из истории скопировано!")
+                except Exception:
+                    pass
+                self._close_history_popup()
+
+            for wg in (row, tm_lbl, tx_lbl):
+                wg.bind("<Button-1>", copy_it)
+                wg.bind("<Enter>", lambda e, r=row, a=tm_lbl, b=tx_lbl: (
+                    r.configure(bg=bg2), a.configure(bg=bg2), b.configure(bg=bg2, fg=acc)
+                ))
+                wg.bind("<Leave>", lambda e, r=row, a=tm_lbl, b=tx_lbl: (
+                    r.configure(bg=bg), a.configure(bg=bg), b.configure(bg=bg, fg=fg)
+                ))
+        self._reposition_history_popup()
+
+    def toggle_history_popup(self):
+        if self.history_win and self.history_win.winfo_exists():
+            self._close_history_popup()
+            return
+        bg, bg2 = get_theme_colors(self.cfg)
+        fg = "#f2f3f7"
+        dim = "#9497ab"
+        acc = self.current_accent()
+
+        hw = tk.Toplevel(self.root)
+        self.history_win = hw
+        hw.overrideredirect(True)
+        hw.attributes("-topmost", True)
+        hw.attributes("-alpha", min(0.97, max(0.85, self.alpha)))
+        hw.configure(bg=bg, highlightthickness=1, highlightbackground=bg2)
+
+        hdr = tk.Frame(hw, bg=bg2, padx=8, pady=4)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="🕘 История треков (клик = копировать)", bg=bg2, fg=acc,
+                 font=("Segoe UI Semibold", 8)).pack(side="left")
+        cls_btn = tk.Label(hdr, text="✕", bg=bg2, fg=dim, font=("Segoe UI", 8), padx=4, cursor="hand2")
+        cls_btn.pack(side="right")
+        cls_btn.bind("<Button-1>", lambda e: self._close_history_popup())
+
+        if self.track_history:
+            clr_btn = tk.Label(hdr, text="Очистить", bg=bg2, fg=dim, font=("Segoe UI", 7), padx=5, cursor="hand2")
+            clr_btn.pack(side="right")
+            clr_btn.bind("<Button-1>", lambda e: (
+                self.track_history.clear(),
+                self.cfg.__setitem__("recent_tracks", []),
+                save_config(self.cfg),
+                self._rebuild_history_rows(),
+            ))
+
+        self._hist_body = tk.Frame(hw, bg=bg, pady=2)
+        self._hist_body.pack(fill="both", expand=True)
+        self._rebuild_history_rows()
+        hw.update_idletasks()
+        hwnd = user32.GetParent(hw.winfo_id()) or hw.winfo_id()
+        st = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, st | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+        apply_win11_corners(hwnd, bg2, small=True)
 
     # ---- Действия
     def _action(self, name):
@@ -3609,6 +4305,13 @@ class Overlay:
         elif name == "ghost":
             self.set_click_through(not self.cfg.get("click_through", False))
             self._flash()
+        elif name == "lyrics":
+            self.set_show_lyrics(not self.cfg.get("show_lyrics", True))
+            self._flash()
+        elif name == "history":
+            if not self.shown:
+                self._show()
+            self.toggle_history_popup()
         elif name == "copy_track":
             self._copy_current_track()
             self._flash()
@@ -3784,12 +4487,14 @@ class Overlay:
             self._vol_focus_k = want_fk
 
         self._render_vol_slider()
+        eq_busy = self._step_eq_bars(now, dt)
         animating = (
             abs(self.vol_target - self.vol_shown) > 0.0004
             or abs(want_fk - self._vol_focus_k) > 0.004
             or now < self._vol_active_until
+            or eq_busy
         )
-        self.root.after(15 if animating else 55, self._vol_anim)
+        self.root.after(22 if eq_busy and not (now < self._vol_active_until) else (15 if animating else 55), self._vol_anim)
 
     def _refresh_volume_now(self):
         if self._vol_dragging:
@@ -3806,13 +4511,39 @@ class Overlay:
 
     def set_alpha(self, a):
         self.alpha = max(0.35, min(1.0, float(a)))
-        if self.shown:
+        self._shown_alpha = self.alpha
+        if self.shown and not self._dodge_active:
             self.root.attributes("-alpha", self.alpha)
         self.cfg["alpha"] = self.alpha
         save_config(self.cfg)
 
+    def _snap_coords(self, x, y):
+        if not self.cfg.get("snap_edges", True) or (user32.GetAsyncKeyState(0x12) & 0x8000):
+            return x, y
+        try:
+            vx = user32.GetSystemMetrics(76)
+            vy = user32.GetSystemMetrics(77)
+            vw = max(320, user32.GetSystemMetrics(78) or self.root.winfo_screenwidth())
+            vh = max(240, user32.GetSystemMetrics(79) or self.root.winfo_screenheight())
+            thr = 13
+            for tx in (vx, vx + 8, vx + vw - self.card_w - 8, vx + vw - self.card_w):
+                if abs(x - tx) <= thr:
+                    x = tx
+                    break
+            for ty in (vy, vy + 8, vy + vh - self.card_h - 8, vy + vh - self.card_h):
+                if abs(y - ty) <= thr:
+                    y = ty
+                    break
+        except Exception:
+            pass
+        return x, y
+
     # ---- Перетаскивание окна (игнорирует нижнюю зону перемотки и ползунок громкости!)
     def _drag_start(self, e):
+        self._press_xr = e.x_root
+        self._press_yr = e.y_root
+        cur_items = self.canvas.find_withtag("current") if self.canvas else ()
+        self._pressed_cover = bool(getattr(self, "id_cover", None) in cur_items)
         if self.cfg.get("locked") or self._in_seek_zone(e.y) or self._in_vol_zone(e.x, e.y):
             self._dragging_win = False
             return
@@ -3823,16 +4554,24 @@ class Overlay:
     def _drag_move(self, e):
         if self.cfg.get("locked") or not getattr(self, "_dragging_win", False):
             return
-        self.base_x = e.x_root - self._dx
-        self.base_y = e.y_root - self._dy
+        nx, ny = self._snap_coords(e.x_root - self._dx, e.y_root - self._dy)
+        self.base_x, self.base_y = nx, ny
         self.root.geometry(f"{self.card_w}x{self.card_h}+{self.base_x}+{self.base_y}")
+        if self.history_win and self.history_win.winfo_exists():
+            self._reposition_history_popup()
 
     def _drag_end(self, e):
-        if not getattr(self, "_dragging_win", False):
-            return
-        self._dragging_win = False
-        self.cfg["x"], self.cfg["y"] = self.base_x, self.base_y
-        save_config(self.cfg)
+        moved = abs(e.x_root - getattr(self, "_press_xr", e.x_root)) + abs(
+            e.y_root - getattr(self, "_press_yr", e.y_root)
+        )
+        was_cover = getattr(self, "_pressed_cover", False)
+        self._pressed_cover = False
+        if getattr(self, "_dragging_win", False):
+            self._dragging_win = False
+            self.cfg["x"], self.cfg["y"] = self.base_x, self.base_y
+            save_config(self.cfg)
+        if was_cover and moved <= 5 and self.cfg.get("history_enabled", True):
+            self.toggle_history_popup()
 
     def _open_context_menu(self, e):
         bg, bg2 = get_theme_colors(self.cfg)
@@ -3856,8 +4595,14 @@ class Overlay:
             pystray.MenuItem("Настройки…", post("settings")),
             pystray.MenuItem("Призрачный режим (клики сквозь)", post("ghost"),
                              checked=lambda item: bool(self.cfg.get("click_through", False))),
+            pystray.MenuItem("Уворот от курсора (в Доте)", post("dodge"),
+                             checked=lambda item: bool(self.cfg.get("dodge_enabled", True))),
             pystray.MenuItem("Показывать реальное время", post("clock"),
                              checked=lambda item: bool(self.cfg.get("show_clock", True))),
+            pystray.MenuItem("Живой эквалайзер", post("eq"),
+                             checked=lambda item: bool(self.cfg.get("show_eq", True))),
+            pystray.MenuItem("Караоке-текст песни", post("lyrics"),
+                             checked=lambda item: bool(self.cfg.get("show_lyrics", True))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Источник: Авто (все сервисы)", post("src_auto"),
                              checked=lambda item: self.cfg.get("music_source", "auto") == "auto"),
@@ -3971,17 +4716,45 @@ class Overlay:
                 elif kind == "gsi":
                     self.gsi_state = data
                     self.apply_gsi_now()
+                elif kind == "gsi_timer":
+                    tm_kind, tm_msg = data
+                    if self.cfg.get("gsi_timers", True):
+                        key_map = {
+                            "lotus": "gsi_timer_lotus",
+                            "wisdom": "gsi_timer_wisdom",
+                            "tormentor": "gsi_timer_tormentor",
+                            "power": "gsi_timer_power",
+                        }
+                        cfg_k = key_map.get(tm_kind)
+                        if not cfg_k or self.cfg.get(cfg_k, False):
+                            self._show_toast(tm_msg, "#22d3ee")
+                            if self.toast_job:
+                                self.root.after_cancel(self.toast_job)
+                            self.toast_job = self.root.after(3200, self._restore_artist_after_toast)
+                            self._flash()
+                elif kind == "lyrics_loaded":
+                    tkey, lines = data
+                    if tkey == self._lyrics_track_key:
+                        self._cur_lyrics = lines or []
+                        self._last_lyric_shown = None
+                        self._refresh_subtitle_line()
                 elif kind == "source":
                     appid, mode = data
                     self.active_source_kind = classify_appid(appid) if appid else mode
                     self.volume.set_target(appid, mode)
                     self._refresh_volume_now()
                 elif kind == "track":
+                    prev_t = self.last_track
+                    same_song = bool(
+                        prev_t and data
+                        and prev_t.get("title") == data.get("title")
+                        and prev_t.get("artist") == data.get("artist")
+                    )
                     self.last_track = data
                     if data:
                         self.active_source_kind = data.get("source", "yandex")
                         write_log(f"[{self.active_source_kind}] {data['title']} - {data['artist']} (cover: {bool(data.get('thumb'))})")
-                    self._on_track(data)
+                    self._on_track(data, cover_only=same_song)
                 elif kind == "playing":
                     if bool(data) != self.playing:
                         self.playing = bool(data)
@@ -3993,6 +4766,7 @@ class Overlay:
                         self.progress = ratio
                         self.pos_sec = pos_s
                         self._draw_progress_bar()
+                        self._refresh_subtitle_line()
                 elif kind == "tray":
                     if data == "toggle":
                         self._toggle()
@@ -4000,8 +4774,14 @@ class Overlay:
                         self.settings_dlg.open()
                     elif data == "ghost":
                         self.set_click_through(not self.cfg.get("click_through", False))
+                    elif data == "dodge":
+                        self._toggle_dodge_quick()
                     elif data == "clock":
                         self.set_show_clock(not self.cfg.get("show_clock", True))
+                    elif data == "eq":
+                        self.set_show_eq(not self.cfg.get("show_eq", True))
+                    elif data == "lyrics":
+                        self.set_show_lyrics(not self.cfg.get("show_lyrics", True))
                     elif data.startswith("style_"):
                         self._set_style(data.split("_", 1)[1])
                     elif data.startswith("src_"):
@@ -4091,27 +4871,33 @@ class Overlay:
                 self._dynamic_accent = extract_cover_accent(raw_img, self.cfg.get("accent", "#ffcc00"))
                 self._refresh_accent_visuals()
             self._set_raw_title(t["title"] or "Без названия")
-            artist = self._fit_text(self._default_artist_fallback(t), self._artist_font, self._artist_max_px)
-            self._set_canvas_text(self.id_artist, self.id_artist_sh, artist)
+            self._last_lyric_shown = None
+            self._refresh_subtitle_line()
             pil = pil or self._placeholder_pil(cov, self.current_accent())
         self.cover_pil = pil
         self._img_refs["cover"] = ImageTk.PhotoImage(pil)
         self.canvas.itemconfigure(self.id_cover, image=self._img_refs["cover"])
         self._update_heart_icon()
 
-    def _on_track(self, t):
+    def _on_track(self, t, cover_only=False):
         _, _, cov = self._card_dims()
-        if not self._scrubbing:
+        if not cover_only and not self._scrubbing:
             self.progress = 0.0
             self.pos_sec = 0.0
             if t is None:
                 self.duration = 0.0
             self._draw_progress_bar()
         if t is None:
+            self._cur_lyrics = []
+            self._lyrics_track_key = None
+            self._last_lyric_shown = None
             raw_title = "Плеер готов"
             artist = self._fit_text(self._default_artist_fallback(None), self._artist_font, self._artist_max_px)
             new_pil = self._placeholder_pil(cov, self.current_accent())
         else:
+            if not cover_only:
+                self._record_track_history(t)
+                self._start_lyrics_fetch(t)
             raw_title = t["title"] or "Без названия"
             artist = self._fit_text(self._default_artist_fallback(t), self._artist_font, self._artist_max_px)
             new_pil = None
@@ -4129,11 +4915,12 @@ class Overlay:
                     self._dynamic_accent = self.cfg.get("accent", "#ffcc00")
                 self._refresh_accent_visuals()
             new_pil = new_pil or self._placeholder_pil(cov, self.current_accent())
-            self._flash()
+            if not cover_only:
+                self._flash()
         self._update_heart_icon()
-        self._animate_track(raw_title, artist, new_pil)
+        self._animate_track(raw_title, artist, new_pil, cover_only=cover_only)
 
-    def _animate_track(self, raw_title, artist, new_pil):
+    def _animate_track(self, raw_title, artist, new_pil, cover_only=False):
         if self.track_job:
             self.root.after_cancel(self.track_job)
             self.track_job = None
@@ -4142,7 +4929,7 @@ class Overlay:
         if old_pil.size != new_pil.size:
             old_pil = old_pil.resize(new_pil.size, Image.LANCZOS)
         t0 = time.perf_counter()
-        swapped = [False]
+        swapped = [bool(cover_only)]
 
         def step():
             t = min(1.0, (time.perf_counter() - t0) * 1000 / TRACK_ANIM_MS)
@@ -4153,8 +4940,9 @@ class Overlay:
             if t >= 0.45 and not swapped[0]:
                 swapped[0] = True
                 self._set_raw_title(raw_title)
+                self._last_lyric_shown = None
                 if not self._toast_active and not self._prog_hover:
-                    self._set_canvas_text(self.id_artist, self.id_artist_sh, artist, self._dim_color)
+                    self._refresh_subtitle_line()
             if t < 1.0:
                 self.track_job = self.root.after(FPS_MS, step)
             else:
