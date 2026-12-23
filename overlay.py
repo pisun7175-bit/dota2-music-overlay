@@ -71,7 +71,7 @@ from icons import (
 
 APP_NAME = "DotaOverlay"
 APP_TITLE = "Dota Overlay"
-APP_VERSION = "3.17"
+APP_VERSION = "3.18"
 
 YANDEX_EXE = "яндекс музыка.exe"
 FCK_EXE = "f_ckcensor.exe"
@@ -315,6 +315,7 @@ DEFAULTS = {
     "show_eq": True,
     "show_lyrics": True,
     "lyric_offset_ms": 320,
+    "eco_mode": False,
     "history_enabled": True,
     "recent_tracks": [],
     "snap_edges": True,
@@ -955,26 +956,39 @@ class AppVolume:
             comtypes.CoInitialize()
         except Exception:
             return
+        cached_meters = []
+        cache_until = 0.0
         while True:
             self._meter_evt.wait()
             if not self._meter_wanted:
                 self._live_peak = 0.0
-                time.sleep(0.05)
+                cached_meters = []
+                cache_until = 0.0
+                time.sleep(0.08)
                 continue
+            now_m = time.monotonic()
+            if now_m >= cache_until or not cached_meters:
+                meters = []
+                try:
+                    for s in self._session_objs():
+                        try:
+                            meters.append(s._ctl.QueryInterface(IAudioMeterInformation))
+                        except Exception:
+                            pass
+                except Exception:
+                    meters = []
+                cached_meters = meters
+                cache_until = now_m + 1.5
             pk = 0.0
-            try:
-                for s in self._session_objs():
-                    try:
-                        m = s._ctl.QueryInterface(IAudioMeterInformation)
-                        v = float(m.GetPeakValue())
-                        if v > pk:
-                            pk = v
-                    except Exception:
-                        pass
-            except Exception:
-                pk = 0.0
+            for m in cached_meters:
+                try:
+                    v = float(m.GetPeakValue())
+                    if v > pk:
+                        pk = v
+                except Exception:
+                    cache_until = 0.0
             self._live_peak = pk
-            time.sleep(0.042)
+            time.sleep(0.068)
 
     def _read_hw(self):
         ss = self._sessions()
@@ -2581,6 +2595,14 @@ class SettingsDialog:
             card, fg, dim,
         )
 
+        self._eco_var = tk.BooleanVar(value=bool(cfg.get("eco_mode", False)))
+        self._toggle_row(
+            s_widgets, "⚡ Эко-режим (слабый ПК)",
+            "Снижает нагрузку на видеокарту и процессор (~15 FPS, облегчённые эффекты)",
+            self._eco_var, lambda: self.app.set_eco_mode(self._eco_var.get(), notify=False),
+            card, fg, dim,
+        )
+
         adv = self._collapsible(
             parent,
             "Тонкая настройка вида (прозрачность, подгон текста, закрепление…)",
@@ -3547,8 +3569,11 @@ class Overlay:
         self._marquee_px = 0.0
         self._marquee_hold_until = 0.0
         self._marquee_last_ts = time.perf_counter()
+        self._marquee_last_key = None
         self._fade_mask_hold = None
         self._fade_mask_move = None
+        self._eq_last_ih = [0, 0, 0, 0]
+        self._lyric_last_key = None
 
         self.last_track = None
         self.cover_pil = None
@@ -3587,7 +3612,8 @@ class Overlay:
         self.root.after(25, self._poll)
         self.root.after(16, self._tick_marquee_60fps)
         self.root.after(16, self._tick_karaoke_60fps)
-        self.root.after(45, self._tick_ptt_and_ghost)
+        ptt_on = bool(self.cfg.get("ptt_enabled", False))
+        self.root.after(45 if ptt_on else 95, self._tick_ptt_and_ghost)
         self.root.after(500, self._tick_clock)
         self.root.after(2000, self._keep_on_top)
         if self.cfg.get("auto_check_updates", True):
@@ -3708,6 +3734,37 @@ class Overlay:
         self._last_lyric_shown = None
         if not self._toast_active and not self._prog_hover:
             self._refresh_subtitle_line()
+
+    def _eco_on(self):
+        return bool(self.cfg.get("eco_mode", False))
+
+    def _put_canvas_pil_img(self, key, item_id, pil_img):
+        """Обновляет ImageTk.PhotoImage на месте (paste) без пересоздания Tk-дескриптора."""
+        if not self.canvas or not item_id or pil_img is None:
+            return
+        cur = self._img_refs.get(key)
+        sz = pil_img.size
+        if cur is not None and getattr(cur, "_cached_size", None) == sz:
+            try:
+                cur.paste(pil_img)
+                return
+            except Exception:
+                pass
+        photo = ImageTk.PhotoImage(pil_img)
+        photo._cached_size = sz
+        self._img_refs[key] = photo
+        self.canvas.itemconfigure(item_id, image=photo)
+
+    def set_eco_mode(self, enabled, notify=True):
+        self.cfg["eco_mode"] = bool(enabled)
+        save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_eco_var"):
+            dlg._eco_var.set(bool(enabled))
+        self._marquee_last_key = None
+        self._lyric_last_key = None
+        if notify:
+            self._show_toast("Эко-режим ВКЛ (~15 FPS)" if enabled else "Эко-режим ВЫКЛ (~30 FPS)")
 
     def set_history_enabled(self, enabled, notify=True):
         self.cfg["history_enabled"] = bool(enabled)
@@ -3836,13 +3893,13 @@ class Overlay:
         tw = int(round(fnt.getlength(self.raw_title)))
         if tw <= W:
             self._marquee_active = False
+            self._marquee_last_key = None
             im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             d = ImageDraw.Draw(im)
             if draw_sh:
                 d.text((1, 2), self.raw_title, font=fnt, fill=sh_rgba)
             d.text((0, 1), self.raw_title, font=fnt, fill=fg_rgba)
-            self._img_refs["title_cur"] = ImageTk.PhotoImage(im)
-            self.canvas.itemconfigure(self.id_title_img, image=self._img_refs["title_cur"])
+            self._put_canvas_pil_img("title_cur", self.id_title_img, im)
             return
 
         loop_text = self.raw_title + "    •    "
@@ -3857,6 +3914,7 @@ class Overlay:
         self._marquee_strip = strip
         self._marquee_loop_w = loop_w
         self._marquee_px = 0.0
+        self._marquee_last_key = None
         now = time.perf_counter()
         self._marquee_hold_until = now + 1.6
         self._marquee_last_ts = now
@@ -3868,17 +3926,21 @@ class Overlay:
             return
         W = self._title_max_px
         ix = int(self._marquee_px)
+        key = (id(self._marquee_strip), W, ix, bool(at_start))
+        if key == self._marquee_last_key:
+            return
+        self._marquee_last_key = key
         crop = self._marquee_strip.crop((ix, 0, ix + W, 16))
         mask = self._fade_mask_hold if at_start else self._fade_mask_move
         r, g, b, a = crop.split()
         crop = Image.merge("RGBA", (r, g, b, ImageChops.multiply(a, mask)))
-        self._img_refs["title_cur"] = ImageTk.PhotoImage(crop)
-        self.canvas.itemconfigure(self.id_title_img, image=self._img_refs["title_cur"])
+        self._put_canvas_pil_img("title_cur", self.id_title_img, crop)
 
     def _tick_marquee_60fps(self):
         now = time.perf_counter()
-        dt = min(0.08, max(0.0, now - self._marquee_last_ts))
+        dt = min(0.12, max(0.0, now - self._marquee_last_ts))
         self._marquee_last_ts = now
+        eco = self._eco_on()
         if self.shown and self._marquee_active and self._marquee_strip:
             if now >= self._marquee_hold_until:
                 self._marquee_px += dt * MARQUEE_SPEED_PX_S
@@ -3888,9 +3950,11 @@ class Overlay:
                     self._render_marquee_frame(at_start=True)
                 else:
                     self._render_marquee_frame(at_start=False)
-            self.root.after(16, self._tick_marquee_60fps)
+            # При скорости 32 px/s достаточно ~30 FPS (или ~16 FPS в эко-режиме): плавно и в 2–4x меньше нагрузки на GPU
+            delay = 65 if (eco or not self.playing) else 33
+            self.root.after(delay, self._tick_marquee_60fps)
         else:
-            self.root.after(100, self._tick_marquee_60fps)
+            self.root.after(260 if eco else 180, self._tick_marquee_60fps)
 
     def _fit_text(self, text, font_spec, max_px):
         if not text:
@@ -4348,6 +4412,7 @@ class Overlay:
         self._eq_base_y = y_bottom
         self._eq_max_h = max_h
         self._eq_xs = []
+        self._eq_last_ih = [0, 0, 0, 0]
         acc = self.current_accent()
         for i in range(4):
             bx = x_left + i * 3
@@ -4401,7 +4466,9 @@ class Overlay:
             self._eq_heights[i] = nh
             bx = self._eq_xs[i]
             ih = max(2, int(round(nh)))
-            self.canvas.coords(bid, bx, yb - ih, bx + 2, yb)
+            if ih != self._eq_last_ih[i]:
+                self._eq_last_ih[i] = ih
+                self.canvas.coords(bid, bx, yb - ih, bx + 2, yb)
         return moving or want_meter
 
     def _preview_seek_time(self, ratio):
@@ -4876,7 +4943,8 @@ class Overlay:
                     self._set_vol_target(v, m2)
         except Exception:
             pass
-        self.root.after(45, self._tick_ptt_and_ghost)
+        ptt_on = bool(self.cfg.get("ptt_enabled", False))
+        self.root.after(45 if ptt_on else 95, self._tick_ptt_and_ghost)
 
     def apply_gsi_now(self):
         if self.volume is None or not self.cfg.get("gsi_enabled", True) or self.gsi_state == "inactive":
@@ -5175,7 +5243,7 @@ class Overlay:
             ix = int(round(dx_f))
             iy = int(round(2.0 + y_off))
 
-            if p_in >= 0.995:
+            if p_in >= 0.995 or self._eco_on():
                 if draw_sh:
                     d.text((ix + 1, iy + 1), tok, font=fnt, fill=(7, 8, 13, int(alpha * 0.88)))
                 d.text((ix, iy), tok, font=fnt, fill=hex_to_rgba_tuple(word_hex, alpha))
@@ -5210,14 +5278,14 @@ class Overlay:
             r, g, b, a = im.split()
             im = Image.merge("RGBA", (r, g, b, ImageChops.multiply(a, mask)))
 
-        self._img_refs["lyric_cur"] = ImageTk.PhotoImage(im)
-        self.canvas.itemconfigure(self.id_lyric_img, image=self._img_refs["lyric_cur"])
+        self._put_canvas_pil_img("lyric_cur", self.id_lyric_img, im)
         self._set_karaoke_layer_visible(True)
 
     def _tick_karaoke_60fps(self):
         now = time.perf_counter()
-        dt = min(0.08, max(0.001, now - self._lyric_last_ts))
+        dt = min(0.12, max(0.001, now - self._lyric_last_ts))
         self._lyric_last_ts = now
+        eco = self._eco_on()
 
         can_karaoke = bool(
             self.shown
@@ -5234,14 +5302,29 @@ class Overlay:
             ent = lookup_active_lyric_entry(self._cur_lyrics, t_pos)
             if ent is not None:
                 self._last_lyric_shown = "__karaoke__"
-                self._render_karaoke_frame(ent, t_pos, dt)
-                self.root.after(16 if self.playing else 65, self._tick_karaoke_60fps)
+                # В паузе или если строка уже целиком раскрыта — не гоняем GPU впустую
+                k_sig = (
+                    ent["start"],
+                    round(t_pos, 2) if self.playing else -1.0,
+                    round(self._beat_pulse, 2) if (self.playing and not eco) else 0.0,
+                    eco,
+                    self._artist_max_px,
+                    self._fg_color,
+                )
+                if k_sig != self._lyric_last_key:
+                    self._lyric_last_key = k_sig
+                    self._render_karaoke_frame(ent, t_pos, dt)
+                elif not self._karaoke_visible:
+                    self._set_karaoke_layer_visible(True)
+                delay = 65 if (eco or not self.playing) else 33
+                self.root.after(delay, self._tick_karaoke_60fps)
                 return
             elif self._karaoke_visible:
+                self._lyric_last_key = None
                 self._last_lyric_shown = None
                 self._refresh_subtitle_line()
 
-        self.root.after(55 if (self.shown and self._cur_lyrics) else 140, self._tick_karaoke_60fps)
+        self.root.after(140 if (self.shown and self._cur_lyrics) else (280 if eco else 220), self._tick_karaoke_60fps)
 
     def _start_lyrics_fetch(self, t, force_dur=None):
         if not t:
@@ -5592,8 +5675,7 @@ class Overlay:
                     d.ellipse((kx - kr, cy - kr, kx + kr, cy + kr), fill=(255, 255, 255, ka), outline=ring_rgba, width=3)
 
                 out = im.resize((W, H), Image.BILINEAR)
-                self._img_refs["vol_pill"] = ImageTk.PhotoImage(out)
-                self.canvas.itemconfigure(self.id_vol_img, image=self._img_refs["vol_pill"])
+                self._put_canvas_pil_img("vol_pill", self.id_vol_img, out)
 
         if self.id_vol_txt:
             if not self.vol_known:
@@ -5628,13 +5710,19 @@ class Overlay:
 
         self._render_vol_slider()
         eq_busy = self._step_eq_bars(now, dt)
-        animating = (
+        eco = self._eco_on()
+        vol_busy = (
             abs(self.vol_target - self.vol_shown) > 0.0004
             or abs(want_fk - self._vol_focus_k) > 0.004
             or now < self._vol_active_until
-            or eq_busy
         )
-        self.root.after(22 if eq_busy and not (now < self._vol_active_until) else (15 if animating else 55), self._vol_anim)
+        if vol_busy:
+            delay = 24 if eco else 16
+        elif eq_busy:
+            delay = 66 if eco else 33
+        else:
+            delay = 250 if eco else 180
+        self.root.after(delay, self._vol_anim)
 
     def _refresh_volume_now(self):
         if self._vol_dragging:
@@ -6004,7 +6092,7 @@ class Overlay:
                     write_log("Не удалось занять клавиши: " + ", ".join(data))
         except queue.Empty:
             pass
-        self.root.after(30, self._poll)
+        self.root.after(50, self._poll)
 
     def _apply_track_instant(self, t):
         acc = self.current_accent()
