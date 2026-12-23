@@ -8,6 +8,7 @@
 """
 import bisect
 import colorsys
+import concurrent.futures
 import ctypes
 import http.server
 import json
@@ -1614,115 +1615,719 @@ def is_dota_foreground():
         return False
 
 
-# ---------------------------------------------------------------- 6. Караоке-строка текста песни (LRCLIB Synced Lyrics)
+# ---------------------------------------------------------------- 6. Караоке-строка текста песни (сторонние базы NetEase YRC/LRC + LRCLIB)
 _LRC_TAG_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_WORD_TAG_RE = re.compile(r"<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>")
+_YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+_YRC_WORD_RE = re.compile(r"\((\d+),(\d+),\d+\)([^\(]*)")
+_CYR_VOWEL_RE = re.compile(r"[аеёиоуыэюя]", re.I)
+_LAT_VOWEL_CLUSTER_RE = re.compile(r"[aeiouy]+", re.I)
+_CREDIT_LINE_RE = re.compile(
+    r"^\s*(?:作词|作曲|编曲|制作人|混音|母带|录音|和声|吉他|贝斯|鼓|统筹|出品|监制|词|曲|op|sp|"
+    r"lyricist|composer|arranger|producer|mixed by|mastered by|written by|"
+    r"автор слов|автор музыки|слова|музыка)\s*[:：/]",
+    re.I,
+)
+_SECTION_HEADER_RE = re.compile(
+    r"^\s*[\[\(]\s*(?:intro|verse|chorus|hook|bridge|outro|pre-?\s*chorus|post-?\s*chorus|"
+    r"refrain|interlude|instrumental|solo|break|drop|skit|"
+    r"куплет|припев|предприпев|интро|аутро|бридж|проигрыш|вступление|кода|скит)\b[^\]\)]*[\]\)]\s*$",
+    re.I,
+)
+_MODIFIER_TAGS = (
+    ("slowed", ("slowed", "slow ")),
+    ("reverb", ("reverb",)),
+    ("sped_up", ("sped up", "speed up", "spedup", "speedup", "nightcore")),
+    ("remix", ("remix", "rmx", "bootleg", "mashup", "vip mix")),
+    ("live", ("live", "concert")),
+    ("acoustic", ("acoustic", "unplugged")),
+    ("instrumental", ("instrumental", "караоке", "karaoke", "минус", "minus")),
+    ("cover", ("cover", "кавер")),
+)
+_GENERIC_ARTIST_LABELS = {
+    "", "яндекс музыка", "вк музыка", "вконтакте", "плеер", "музыка",
+    "youtube music", "spotify", "soundcloud", "неизвестен", "unknown",
+}
 _LYRICS_CACHE = {}
 _LYRICS_LOCK = threading.Lock()
 
 
+def _tag_to_sec(m):
+    mm = int(m.group(1))
+    ss = int(m.group(2))
+    frac_s = m.group(3) or "0"
+    frac = int(frac_s) / (1000.0 if len(frac_s) == 3 else (100.0 if len(frac_s) == 2 else 10.0))
+    return mm * 60.0 + ss + frac
+
+
+def _is_credit_or_noise_lyric(text):
+    s = (text or "").strip()
+    if not s:
+        return True
+    if s.startswith("{") and s.endswith("}"):
+        return True
+    if _CREDIT_LINE_RE.match(s) or _SECTION_HEADER_RE.match(s):
+        return True
+    low = s.lower()
+    if low.startswith(("offset:", "by:", "ar:", "ti:", "al:", "re:", "ve:")):
+        return True
+    return False
+
+
+def _count_word_syllables(tok):
+    low = (tok or "").lower().replace("ё", "е")
+    alpha_len = sum(1 for ch in low if ch.isalnum())
+    if alpha_len == 0:
+        return 1, 0
+    cyr_v = len(_CYR_VOWEL_RE.findall(low))
+    clusters = _LAT_VOWEL_CLUSTER_RE.findall(low)
+    lat_v = len(clusters)
+    clean_lat = re.sub(r"[^a-z]", "", low)
+    if (
+        lat_v > 1
+        and clean_lat.endswith("e")
+        and not clean_lat.endswith(("le", "ee", "ie", "oe", "ye", "ue"))
+    ):
+        lat_v -= 1
+    return max(1, cyr_v + lat_v), alpha_len
+
+
+def _schedule_words_for_line(t0, t1, raw_lyric):
+    """
+    Строит пословное расписание [(w_start, w_end, word), ...] и флаг exact_words:
+    1) Если в LRC есть enhanced-теги <mm:ss.xx> для каждого слова — берёт их точные тайминги.
+    2) Для обычного LRC считает реальные слоги (русские гласные + английские гласные кластеры без немой 'e')
+       с живым темпом вокала (~0.17с/слог), чтобы слова никогда не отставали от быстрой читки и припевов.
+    """
+    clean_text = _LRC_WORD_TAG_RE.sub("", raw_lyric or "").strip()
+    clean_text = re.sub(r"\s+", " ", clean_text)
+    if not clean_text or _is_credit_or_noise_lyric(clean_text):
+        return "", [], False
+
+    # 1. Enhanced LRC (<mm:ss.xx> слово)
+    wtags = list(_LRC_WORD_TAG_RE.finditer(raw_lyric))
+    if wtags:
+        words_out = []
+        prefix = raw_lyric[:wtags[0].start()].strip()
+        first_tag_sec = _tag_to_sec(wtags[0])
+        if prefix and first_tag_sec > float(t0) + 0.03:
+            p_toks = prefix.split()
+            pn = len(p_toks)
+            span_p = max(0.08, first_tag_sec - float(t0))
+            for pidx, ptok in enumerate(p_toks):
+                s0 = float(t0) + span_p * (pidx / pn)
+                s1 = float(t0) + span_p * ((pidx + 1) / pn)
+                words_out.append((s0, max(s0 + 0.06, s1), ptok))
+        for i, m in enumerate(wtags):
+            ws = _tag_to_sec(m)
+            seg_end = wtags[i + 1].start() if (i + 1) < len(wtags) else len(raw_lyric)
+            seg = raw_lyric[m.end():seg_end].strip()
+            we = _tag_to_sec(wtags[i + 1]) if (i + 1) < len(wtags) else min(float(t1), ws + 0.38)
+            if seg:
+                seg_toks = seg.split()
+                sub_n = max(1, len(seg_toks))
+                for sub_idx, tok in enumerate(seg_toks):
+                    s0 = ws + (we - ws) * (sub_idx / sub_n)
+                    s1 = ws + (we - ws) * ((sub_idx + 1) / sub_n)
+                    words_out.append((s0, max(s0 + 0.06, s1), tok))
+        if len(words_out) >= 2 or (len(words_out) == 1 and len(clean_text.split()) == 1):
+            return clean_text, words_out, True
+
+    # 2. Быстрая слоговая модель вокала для стандартного LRC (без растягивания на паузы)
+    tokens = [w for w in clean_text.split(" ") if w]
+    if not tokens:
+        return "", [], False
+
+    gap = max(0.45, float(t1) - float(t0))
+    total_syll = 0
+    punct_cnt = 0
+    weights = []
+    pauses_before = []
+
+    for idx, tok in enumerate(tokens):
+        syll, alpha_len = _count_word_syllables(tok)
+        total_syll += syll
+
+        p_before = 0.0
+        if idx > 0:
+            prev = tokens[idx - 1]
+            if prev.endswith((",", ";", ":", "—", "–")):
+                p_before += 0.22
+                punct_cnt += 1
+            elif prev.endswith((".", "!", "?", "…")):
+                p_before += 0.32
+                punct_cnt += 1
+            if tok.startswith("(") and not prev.startswith("("):
+                p_before += 0.34
+                punct_cnt += 1
+        pauses_before.append(p_before)
+
+        w_dur = 0.26 + 0.54 * syll + 0.025 * min(10, alpha_len)
+        weights.append(w_dur)
+
+    # Живой темп вокала (~0.172с на слог): фраза успевает пропеться вовремя и не плетётся позади голоса!
+    natural_max = max(0.72, total_syll * 0.172 + punct_cnt * 0.14 + 0.16)
+    vocal_span = min(max(0.36, gap * 0.74), natural_max)
+
+    total_units = sum(weights) + sum(pauses_before)
+    if total_units <= 0:
+        total_units = 1.0
+    unit_sec = vocal_span / total_units
+
+    cur_t = float(t0)
+    words_out = []
+    for w_u, pb_u, tok in zip(weights, pauses_before, tokens):
+        cur_t += pb_u * unit_sec
+        dur_s = max(0.055, w_u * unit_sec)
+        words_out.append((cur_t, cur_t + dur_s, tok))
+        cur_t += dur_s
+    return clean_text, words_out, False
+
+
+def parse_netease_yrc(yrc_text):
+    """
+    Парсит студийный пословный формат NetEase YRC ([line_ms,dur_ms](word_ms,dur_ms,0)слово)
+    с миллисекундной точностью каждого слова и слога.
+    """
+    if not yrc_text:
+        return []
+    schedule = []
+    for raw_ln in yrc_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("{"):
+            continue
+        m_line = _YRC_LINE_RE.match(ln)
+        if not m_line:
+            continue
+        line_start = int(m_line.group(1)) / 1000.0
+        line_dur = max(0.15, int(m_line.group(2)) / 1000.0)
+        body = m_line.group(3)
+
+        words = []
+        cur_word = ""
+        cur_ws = 0.0
+        cur_we = 0.0
+        sep_pending = True
+
+        for wm in _YRC_WORD_RE.finditer(body):
+            ws = int(wm.group(1)) / 1000.0
+            wd = max(0.03, int(wm.group(2)) / 1000.0)
+            we = ws + wd
+            chunk = wm.group(3)
+            if not chunk:
+                continue
+            lead_sp = chunk[0].isspace()
+            trail_sp = chunk[-1].isspace()
+            core = chunk.strip()
+            if not core or core == "*":
+                if lead_sp or trail_sp:
+                    sep_pending = True
+                continue
+
+            parts = core.split()
+            for pidx, part in enumerate(parts):
+                p_s = ws + (we - ws) * (pidx / len(parts))
+                p_e = ws + (we - ws) * ((pidx + 1) / len(parts))
+                if sep_pending or lead_sp or pidx > 0 or not cur_word:
+                    if cur_word:
+                        words.append((cur_ws, max(cur_ws + 0.05, cur_we), cur_word))
+                    cur_word = part
+                    cur_ws = p_s
+                    cur_we = p_e
+                else:
+                    # Склеиваем слоги одного слова ("un" + "for" + "given") с сохранением общего интервала
+                    cur_word += part
+                    cur_we = max(cur_we, p_e)
+                sep_pending = False
+
+            if trail_sp:
+                sep_pending = True
+
+        if cur_word:
+            words.append((cur_ws, max(cur_ws + 0.05, cur_we), cur_word))
+
+        clean_text = " ".join(w[2] for w in words).strip()
+        if not words or not clean_text or _is_credit_or_noise_lyric(clean_text):
+            continue
+        if len(schedule) < 3 and ":" in clean_text and _is_credit_or_noise_lyric(clean_text):
+            continue
+
+        t0 = min(line_start, words[0][0])
+        t1 = max(line_start + line_dur, words[-1][1] + 0.08)
+        schedule.append({
+            "start": t0,
+            "end": t1,
+            "text": clean_text,
+            "words": words,
+            "exact_words": True,
+        })
+
+    schedule.sort(key=lambda e: e["start"])
+    for i in range(len(schedule) - 1):
+        nxt_s = schedule[i + 1]["start"]
+        if schedule[i]["end"] > nxt_s and nxt_s > schedule[i]["start"]:
+            schedule[i]["end"] = nxt_s
+        elif nxt_s > schedule[i]["end"]:
+            # Держим строку на экране в коротких паузах между фразами (до начала следующей строки)
+            schedule[i]["end"] = min(nxt_s, schedule[i]["words"][-1][1] + 3.2)
+    return schedule
+
+
 def parse_lrc_lines(lrc_text):
-    """Парсит синхронный LRC-текст в отсортированный список [(секунды, строка), ...]."""
+    """
+    Парсит синхронный LRC-текст в отсортированный список словарей со словами и таймингами:
+      [{"start": float, "end": float, "text": str, "words": [(ws, we, word), ...], "exact_words": bool}, ...]
+    """
     if not lrc_text:
         return []
-    entries = []
+    raw_entries = []
     for raw_ln in lrc_text.splitlines():
-        tags = list(_LRC_TAG_RE.finditer(raw_ln))
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("{"):
+            continue
+        tags = list(_LRC_TAG_RE.finditer(ln))
         if not tags:
             continue
-        lyric = _LRC_TAG_RE.sub("", raw_ln).strip()
+        lyric_body = _LRC_TAG_RE.sub("", ln).strip()
+        if lyric_body and _is_credit_or_noise_lyric(lyric_body):
+            continue
         for m in tags:
-            mm = int(m.group(1))
-            ss = int(m.group(2))
-            frac_s = m.group(3) or "0"
-            frac = int(frac_s) / (1000.0 if len(frac_s) == 3 else (100.0 if len(frac_s) == 2 else 10.0))
-            entries.append((mm * 60.0 + ss + frac, lyric))
-    entries.sort(key=lambda x: x[0])
-    return entries
+            raw_entries.append((_tag_to_sec(m), lyric_body))
+    raw_entries.sort(key=lambda x: x[0])
+    if not raw_entries:
+        return []
+
+    schedule = []
+    n = len(raw_entries)
+    for i, (t0, raw_body) in enumerate(raw_entries):
+        t1 = raw_entries[i + 1][0] if (i + 1) < n else (t0 + 4.0)
+        if t1 <= t0:
+            t1 = t0 + 2.2
+        clean_text, words, is_exact = _schedule_words_for_line(t0, t1, raw_body)
+        schedule.append({
+            "start": t0,
+            "end": t1,
+            "text": clean_text,
+            "words": words,
+            "exact_words": is_exact,
+        })
+    return [e for e in schedule if e.get("text") and e.get("words") or not e.get("text")]
+
+
+def lookup_active_lyric_entry(schedule, pos_sec):
+    """Возвращает активный словарь строки с пословным расписанием для позиции pos_sec."""
+    if not schedule:
+        return None
+    lead_look = 0.14
+    if isinstance(schedule[0], tuple):
+        times = [x[0] for x in schedule]
+        idx = bisect.bisect_right(times, float(pos_sec) + lead_look) - 1
+        if idx < 0 or not schedule[idx][1]:
+            return None
+        t0, txt = schedule[idx]
+        t1 = schedule[idx + 1][0] if (idx + 1) < len(schedule) else (t0 + 4.0)
+        ct, ws, ex = _schedule_words_for_line(t0, t1, txt)
+        return {"start": t0, "end": t1, "text": ct, "words": ws, "exact_words": ex}
+
+    times = [e["start"] for e in schedule]
+    idx = bisect.bisect_right(times, float(pos_sec) + lead_look) - 1
+    if idx < 0:
+        return None
+    entry = schedule[idx]
+    if not entry.get("text") or not entry.get("words"):
+        return None
+    last_w_end = entry["words"][-1][1]
+    if float(pos_sec) > min(entry["end"], last_w_end + 5.5):
+        return None
+    return entry
 
 
 def lookup_lyric_line(parsed_lines, pos_sec):
-    """Возвращает текущую строчку песни для позиции pos_sec (с опережением 0.22 сек под вокал)."""
-    if not parsed_lines:
-        return ""
-    times = [x[0] for x in parsed_lines]
-    idx = bisect.bisect_right(times, float(pos_sec) + 0.22) - 1
-    if idx < 0:
-        return ""
-    return parsed_lines[idx][1]
+    """Возвращает текст текущей строчки песни для позиции pos_sec."""
+    ent = lookup_active_lyric_entry(parsed_lines, pos_sec)
+    return ent["text"] if ent else ""
 
 
 def _clean_query_title(s):
-    s = re.sub(r"\s*[\(\[](?:feat\.?|ft\.?|prod\.?|ost|remix|slowed|speed up)[^\)\]]*[\)\]]", "", s, flags=re.I)
+    s = re.sub(
+        r"\s*[\(\[\{](?:feat\.?|ft\.?|prod\.?|with\s|при\s+уч\.?|ost|official|audio|video|remaster[^\)\]\}]*)[^\)\]\}]*[\)\]\}]",
+        "",
+        s or "",
+        flags=re.I,
+    )
+    s = re.sub(r"\s+-\s+(?:remastered|single|version|edit).*$", "", s, flags=re.I)
     return s.strip()
+
+
+def _extract_modifier_set(s):
+    low = (s or "").lower().replace("ё", "е")
+    found = set()
+    for tag_name, variants in _MODIFIER_TAGS:
+        if any(v in low for v in variants):
+            found.add(tag_name)
+    return found
+
+
+def _norm_cmp_text(s):
+    low = (s or "").lower().replace("ё", "е")
+    low = re.sub(
+        r"[\(\[\{](?:feat\.?|ft\.?|prod\.?|with\s|при\s+уч\.?)[^\)\]\}]*[\)\]\}]",
+        " ",
+        low,
+    )
+    for _tname, variants in _MODIFIER_TAGS:
+        for v in variants:
+            low = low.replace(v, " ")
+    low = re.sub(r"[^a-zа-я0-9]+", " ", low)
+    return re.sub(r"\s+", " ", low).strip()
+
+
+def _split_artists_norm(artist_str):
+    raw = (artist_str or "").lower().replace("ё", "е")
+    if raw.strip() in _GENERIC_ARTIST_LABELS:
+        return []
+    parts = re.split(r"[,;&/]|(?:\s+(?:feat\.?|ft\.?|x|х|with|and|и|при уч\.?)\s+)", raw)
+    out = []
+    for p in parts:
+        np = re.sub(r"[^a-zа-я0-9]+", " ", p).strip()
+        if np and np not in _GENERIC_ARTIST_LABELS and np not in out:
+            out.append(np)
+    return out
+
+
+def _score_lyric_candidate(target_title, target_artist, target_dur, cand_title, cand_artists_str, cand_dur=0.0):
+    """
+    Строгая оценка совпадения трека, версии (оригинал vs slowed/sped up/remix) и длительности.
+    Возвращает отрицательное число (<0), если кандидат не подходит и должен быть отброшен.
+    """
+    nt = _norm_cmp_text(target_title)
+    nc = _norm_cmp_text(cand_title)
+    if not nt or not nc:
+        return -999.0
+
+    score = 0.0
+
+    # 1. Проверка названия трека
+    if nt == nc:
+        score += 68.0
+    else:
+        t_toks = set(nt.split())
+        c_toks = set(nc.split())
+        inter = t_toks & c_toks
+        if not inter:
+            return -999.0
+        cov_t = len(inter) / max(1, len(t_toks))
+        cov_c = len(inter) / max(1, len(c_toks))
+        if nt in nc or nc in nt:
+            if min(cov_t, cov_c) >= 0.5:
+                score += 46.0
+            else:
+                score += 24.0
+        elif cov_t >= 0.75 and cov_c >= 0.6:
+            score += 36.0
+        else:
+            return -999.0
+
+    # 2. Защита от чужих версий (slowed / sped up / nightcore / remix / instrumental / cover)
+    t_mods = _extract_modifier_set(f"{target_title} {target_artist}")
+    c_mods = _extract_modifier_set(f"{cand_title} {cand_artists_str}")
+    if ("instrumental" in c_mods and "instrumental" not in t_mods) or (
+        "cover" in c_mods and "cover" not in t_mods
+    ):
+        return -999.0
+    sym_diff = t_mods ^ c_mods
+    if sym_diff:
+        if any(k in sym_diff for k in ("slowed", "sped_up", "remix", "live")):
+            score -= 95.0
+        else:
+            score -= 45.0
+
+    # 3. Проверка длительности (отсекает TikTok sped-up 152с вместо оригинала 217с!)
+    has_both_dur = bool(target_dur and target_dur > 15 and cand_dur and cand_dur > 15)
+    dur_diff = abs(float(cand_dur) - float(target_dur)) if has_both_dur else None
+    if has_both_dur:
+        if dur_diff > 11.5:
+            return -999.0
+        if dur_diff <= 1.8:
+            score += 75.0
+        elif dur_diff <= 3.5:
+            score += 58.0
+        elif dur_diff <= 6.5:
+            score += 30.0
+        else:
+            score += 6.0
+
+    # 4. Проверка исполнителя
+    t_arts = _split_artists_norm(target_artist)
+    c_arts = _split_artists_norm(cand_artists_str)
+    if t_arts:
+        art_match = 0.0
+        for ta in t_arts:
+            for ca in c_arts:
+                if ta == ca:
+                    art_match = max(art_match, 58.0)
+                elif (len(ta) >= 3 and ta in ca) or (len(ca) >= 3 and ca in ta):
+                    art_match = max(art_match, 40.0)
+                else:
+                    ta_set = set(ta.split())
+                    ca_set = set(ca.split())
+                    if ta_set and (ta_set <= ca_set or ca_set <= ta_set):
+                        art_match = max(art_match, 34.0)
+        if art_match > 0:
+            score += art_match
+        else:
+            # Без совпадения артиста допускаем ТОЛЬКО многословное точное название + идеальное совпадение длительности ±2с
+            if not (nt == nc and len(nt.split()) >= 2 and dur_diff is not None and dur_diff <= 2.0):
+                return -999.0
+
+    return score
+
+
+def _search_lrclib_candidates(title, artist, duration, ctx):
+    """Ищет кандидатов синхронного текста в независимой базе LRCLIB (lrclib.net)."""
+    headers = {
+        "User-Agent": "DotaOverlay/3.15 (https://github.com/pisun7175-bit/dota2-music-overlay)",
+        "Accept": "application/json",
+    }
+
+    def _get_json(url):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=3.8, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    best_entry = None
+    best_score = -999.0
+
+    def _consider_item(it):
+        nonlocal best_entry, best_score
+        if not isinstance(it, dict) or it.get("instrumental"):
+            return
+        raw_lrc = it.get("syncedLyrics")
+        if not raw_lrc:
+            return
+        c_title = it.get("trackName") or it.get("name") or ""
+        c_art = it.get("artistName") or ""
+        c_dur = float(it.get("duration") or 0.0)
+        sc = _score_lyric_candidate(title, artist, duration, c_title, c_art, c_dur)
+        if sc < 55.0:
+            return
+        sched = parse_lrc_lines(raw_lrc)
+        has_real_words = sum(1 for e in sched if e.get("words")) >= 2
+        if not has_real_words:
+            return
+        is_exact = any(e.get("exact_words") for e in sched)
+        total_sc = sc + (26.0 if is_exact else 0.0)
+        if total_sc > best_score:
+            best_score = total_sc
+            best_entry = (total_sc, is_exact, sched)
+
+    # 1. Прямой точный запрос /api/get (только когда уже известна реальная длительность трека или артист)
+    real_arts = _split_artists_norm(artist)
+    if real_arts and duration and duration > 15:
+        try:
+            params = {
+                "track_name": title,
+                "artist_name": artist.split(",")[0].strip(),
+                "duration": int(round(duration)),
+            }
+            item = _get_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
+            _consider_item(item)
+            if best_entry and best_score >= 175.0:
+                return best_entry
+        except Exception:
+            pass
+
+    # 2. Поиск списка кандидатов /api/search со строгой фильтрацией по длительности и версии
+    primary_artist = artist.split(",")[0].strip() if real_arts else ""
+    queries = []
+    if primary_artist:
+        queries.append(f"{primary_artist} {title}".strip())
+    ct = _clean_query_title(title)
+    if ct and ct.lower() != title.lower():
+        q2 = f"{primary_artist} {ct}".strip() if primary_artist else ct
+        if q2 not in queries:
+            queries.append(q2)
+    if not queries:
+        queries.append(title)
+
+    for q_str in queries[:2]:
+        try:
+            items = _get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q_str}))
+            if isinstance(items, list):
+                for it in items[:15]:
+                    _consider_item(it)
+            if best_entry and best_score >= 165.0:
+                break
+        except Exception:
+            pass
+
+    return best_entry
+
+
+def _search_netease_candidates(title, artist, duration, ctx):
+    """
+    Ищет студийный пословный YRC (миллисекундные тайминги каждого слова!) и синхронный LRC
+    в сторонней базе NetEase Cloud Music (music.163.com — работает напрямую без ключей).
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://music.163.com/",
+        "Accept": "application/json",
+    }
+
+    real_arts = _split_artists_norm(artist)
+    primary_artist = artist.split(",")[0].strip() if real_arts else ""
+    ct = _clean_query_title(title)
+    queries = []
+    if primary_artist:
+        queries.append(f"{title} {primary_artist}".strip())
+        if ct and ct.lower() != title.lower():
+            queries.append(f"{ct} {primary_artist}".strip())
+    else:
+        queries.append(title)
+
+    ranked_songs = []
+    seen_ids = set()
+
+    for q_str in queries[:2]:
+        try:
+            body = urllib.parse.urlencode({"s": q_str, "type": 1, "offset": 0, "limit": 10}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://music.163.com/api/cloudsearch/pc",
+                data=body,
+                headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
+            )
+            with urllib.request.urlopen(req, timeout=3.8, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            songs = ((data.get("result") or {}).get("songs")) or []
+            for sg in songs:
+                if not isinstance(sg, dict):
+                    continue
+                sid = sg.get("id")
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                c_title = sg.get("name") or ""
+                alia = sg.get("alia") or []
+                if alia and isinstance(alia, list):
+                    c_title_full = f"{c_title} ({' '.join(str(x) for x in alia)})"
+                else:
+                    c_title_full = c_title
+                ar_list = sg.get("ar") or sg.get("artists") or []
+                ar_names = []
+                for ar in ar_list:
+                    if isinstance(ar, dict):
+                        if ar.get("name"):
+                            ar_names.append(str(ar["name"]))
+                        for al in (ar.get("alia") or []):
+                            if al:
+                                ar_names.append(str(al))
+                c_art = ", ".join(ar_names)
+                c_dur = float(sg.get("dt") or sg.get("duration") or 0.0) / 1000.0
+                sc = max(
+                    _score_lyric_candidate(title, artist, duration, c_title, c_art, c_dur),
+                    _score_lyric_candidate(title, artist, duration, c_title_full, c_art, c_dur),
+                )
+                if sc >= 55.0:
+                    ranked_songs.append((sc, sid))
+            if ranked_songs and max(x[0] for x in ranked_songs) >= 160.0:
+                break
+        except Exception:
+            pass
+
+    if not ranked_songs:
+        return None
+
+    ranked_songs.sort(key=lambda x: x[0], reverse=True)
+    best_entry = None
+    best_score = -999.0
+
+    for base_sc, sid in ranked_songs[:3]:
+        try:
+            lrc_url = f"https://music.163.com/api/song/lyric/v1?id={sid}&lv=0&tv=0&yv=0&rv=0"
+            req = urllib.request.Request(lrc_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
+                ldata = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(ldata, dict) or ldata.get("pureMusic"):
+                continue
+
+            # Приоритет №1: студийный миллисекундный пословный YRC!
+            yrc_raw = ((ldata.get("yrc") or {}).get("lyric")) or ""
+            if yrc_raw:
+                y_sched = parse_netease_yrc(yrc_raw)
+                if len(y_sched) >= 2:
+                    tot = base_sc + 30.0
+                    if tot > best_score:
+                        best_score = tot
+                        best_entry = (tot, True, y_sched)
+                    if tot >= 180.0:
+                        break
+
+            # Приоритет №2: построчный синхронный LRC
+            lrc_raw = ((ldata.get("lrc") or {}).get("lyric")) or ""
+            if lrc_raw:
+                l_sched = parse_lrc_lines(lrc_raw)
+                if sum(1 for e in l_sched if e.get("words")) >= 2:
+                    is_ex = any(e.get("exact_words") for e in l_sched)
+                    tot = base_sc + (24.0 if is_ex else 0.0)
+                    if tot > best_score:
+                        best_score = tot
+                        best_entry = (tot, is_ex, l_sched)
+        except Exception:
+            pass
+
+    return best_entry
 
 
 def fetch_synced_lyrics(title, artist, duration=0.0):
     """
-    Ищет синхронный текст (.lrc) в открытой базе LRCLIB (бесплатно, без API-ключей).
-    Кэширует результат в памяти, чтобы не делать повторных запросов.
+    Параллельно ищет точный синхронный текст песни в независимых сторонних базах
+    (NetEase Cloud Music YRC/LRC + LRCLIB — НЕ Яндекс Музыка!).
+    Строго сверяет название, артиста, модификаторы (slowed/sped up/remix) и длительность трека,
+    отдавая приоритет студийной миллисекундной пословной разметке (YRC / Enhanced LRC).
     """
     t = (title or "").strip()
     a = (artist or "").strip()
     if not t or is_placeholder_media_title(t, a) or is_voice_message_metadata(t, a):
         return []
 
-    cache_key = (t.lower(), a.lower())
+    dur_val = float(duration or 0.0)
+    dur_bucket = int(round(dur_val / 3.0)) if dur_val > 15.0 else 0
+    cache_key = (t.lower(), a.lower(), dur_bucket)
     with _LYRICS_LOCK:
         if cache_key in _LYRICS_CACHE:
             return _LYRICS_CACHE[cache_key]
 
-    headers = {
-        "User-Agent": "DotaOverlay/3.13 (https://github.com/pisun7175-bit/dota2-music-overlay)",
-        "Accept": "application/json",
-    }
     ctx = _https_ctx()
-    parsed = []
-
-    def _query_json(url):
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-    # 1. Точный запрос /api/get (если известен артист)
-    if a:
-        try:
-            params = {"track_name": t, "artist_name": a}
-            if duration and duration > 15:
-                params["duration"] = int(round(duration))
-            data = _query_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
-            if isinstance(data, dict) and data.get("syncedLyrics"):
-                parsed = parse_lrc_lines(data["syncedLyrics"])
-        except Exception:
-            pass
-
-    # 2. Поиск /api/search (в том числе по очищенному от "(feat. ...)" названию и первому артисту)
-    if not parsed:
-        primary_artist = a.split(",")[0].strip() if a else ""
-        queries = [(t, primary_artist)]
-        ct = _clean_query_title(t)
-        if ct and ct.lower() != t.lower():
-            queries.append((ct, primary_artist))
-
-        for qt, qa in queries:
+    candidates = []
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    try:
+        f_ne = ex.submit(_search_netease_candidates, t, a, dur_val, ctx)
+        f_lr = ex.submit(_search_lrclib_candidates, t, a, dur_val, ctx)
+        done, _ = concurrent.futures.wait([f_ne, f_lr], timeout=4.8)
+        for fut in done:
             try:
-                q_str = f"{qa} {qt}".strip() if qa else qt
-                items = _query_json(
-                    "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q_str})
-                )
-                if isinstance(items, list):
-                    synced_items = [it for it in items if isinstance(it, dict) and it.get("syncedLyrics")]
-                    if synced_items:
-                        if duration and duration > 15:
-                            synced_items.sort(key=lambda it: abs(float(it.get("duration") or 0) - duration))
-                        parsed = parse_lrc_lines(synced_items[0]["syncedLyrics"])
-                        if parsed:
-                            break
+                res = fut.result()
+                if res:
+                    candidates.append(res)
             except Exception:
                 pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    parsed = []
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], 1 if item[1] else 0), reverse=True)
+        parsed = candidates[0][2]
 
     with _LYRICS_LOCK:
-        if len(_LYRICS_CACHE) >= 80:
+        if len(_LYRICS_CACHE) >= 100:
             _LYRICS_CACHE.pop(next(iter(_LYRICS_CACHE)))
-        _LYRICS_CACHE[cache_key] = parsed
+        # Не кэшируем пустой ответ навсегда, если длительность ещё не была известна (dur_bucket == 0)
+        if parsed or dur_bucket > 0:
+            _LYRICS_CACHE[cache_key] = parsed
     return parsed
 

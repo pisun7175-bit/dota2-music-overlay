@@ -50,6 +50,7 @@ from features import (
     is_dota_foreground,
     is_placeholder_media_title,
     is_voice_message_metadata,
+    lookup_active_lyric_entry,
     lookup_lyric_line,
     open_app_github_page,
     open_fckcensor_download_page,
@@ -70,7 +71,7 @@ from icons import (
 
 APP_NAME = "DotaOverlay"
 APP_TITLE = "Dota Overlay"
-APP_VERSION = "3.13"
+APP_VERSION = "3.17"
 
 YANDEX_EXE = "яндекс музыка.exe"
 FCK_EXE = "f_ckcensor.exe"
@@ -313,6 +314,7 @@ DEFAULTS = {
     "clock_seconds": False,
     "show_eq": True,
     "show_lyrics": True,
+    "lyric_offset_ms": 320,
     "history_enabled": True,
     "recent_tracks": [],
     "snap_edges": True,
@@ -323,6 +325,7 @@ DEFAULTS = {
     "gsi_timer_wisdom": True,
     "gsi_timer_tormentor": True,
     "gsi_timer_power": False,
+    "onboarding_dismissed": False,
     "hotkeys": DEFAULT_HOTKEYS,
 }
 
@@ -1591,6 +1594,30 @@ class MediaWatcher:
                         continue
                     self._empty_meta_since = 0.0
 
+                    # Считываем реальную длительность и позицию ДО отправки события track,
+                    # чтобы поиск текста никогда не брал старую длительность от прошлого трека!
+                    dur = 0.0
+                    cur_pos = 0.0
+                    has_tl = False
+                    try:
+                        tl = s.get_timeline_properties()
+                        st_s = tl.start_time.total_seconds()
+                        end_s = tl.end_time.total_seconds()
+                        dur = max(0.0, end_s - st_s)
+                        pos = max(0.0, tl.position.total_seconds() - st_s)
+                        if playing and dur > 0 and tl.last_updated_time:
+                            now = datetime.datetime.now(datetime.timezone.utc)
+                            dt = (now - tl.last_updated_time).total_seconds()
+                            if -2.0 <= dt <= max(dur + 60.0, 14400.0):
+                                pos += max(0.0, dt)
+                        self._start_sec = st_s
+                        self._dur_sec = dur
+                        self._pos_sec = min(dur, max(0.0, pos)) if dur > 0 else 0.0
+                        cur_pos = self._pos_sec
+                        has_tl = True
+                    except Exception:
+                        pass
+
                     key = (appid, title, artist)
                     if key != self._last_key:
                         self._last_key = key
@@ -1606,6 +1633,26 @@ class MediaWatcher:
                                 if not (is_placeholder_media_title(t2, a2) and (kind == "web" or not a2)):
                                     title, artist = t2, a2
                             props = props2
+                        # Повторно берём свежий таймлайн после 0.22с ожидания, когда плеер уже обновил end_time
+                        try:
+                            tl2 = s.get_timeline_properties()
+                            st2 = tl2.start_time.total_seconds()
+                            end2 = tl2.end_time.total_seconds()
+                            dur2 = max(0.0, end2 - st2)
+                            pos2 = max(0.0, tl2.position.total_seconds() - st2)
+                            if playing and dur2 > 0 and tl2.last_updated_time:
+                                now2 = datetime.datetime.now(datetime.timezone.utc)
+                                dt2 = (now2 - tl2.last_updated_time).total_seconds()
+                                if -2.0 <= dt2 <= max(dur2 + 60.0, 14400.0):
+                                    pos2 += max(0.0, dt2)
+                            self._start_sec = st2
+                            self._dur_sec = dur2
+                            self._pos_sec = min(dur2, max(0.0, pos2)) if dur2 > 0 else 0.0
+                            dur = dur2
+                            cur_pos = self._pos_sec
+                            has_tl = True
+                        except Exception:
+                            pass
                         thumb = await self._read_thumb(props.thumbnail if props else None)
                         self._last_key = (appid, title, artist)
                         self._last_has_thumb = bool(thumb)
@@ -1616,6 +1663,8 @@ class MediaWatcher:
                             "artist": artist,
                             "thumb": thumb,
                             "source": kind,
+                            "duration": dur,
+                            "pos": cur_pos,
                         }))
                     elif not self._last_has_thumb and (now_m - self._last_thumb_retry) >= 0.85:
                         # Догружаем обложку трека, если Яндекс Музыка / браузер подтянул её чуть позже заголовка!
@@ -1630,29 +1679,16 @@ class MediaWatcher:
                                     "artist": artist,
                                     "thumb": thumb,
                                     "source": kind,
+                                    "duration": dur,
+                                    "pos": cur_pos,
                                 }))
                     self.out.put(("playing", playing))
 
-                    try:
-                        tl = s.get_timeline_properties()
-                        st_s = tl.start_time.total_seconds()
-                        end_s = tl.end_time.total_seconds()
-                        dur = max(0.0, end_s - st_s)
-                        pos = max(0.0, tl.position.total_seconds() - st_s)
-                        if playing and dur > 0 and tl.last_updated_time:
-                            now = datetime.datetime.now(datetime.timezone.utc)
-                            dt = (now - tl.last_updated_time).total_seconds()
-                            if -2.0 <= dt <= max(dur + 60.0, 14400.0):
-                                pos += max(0.0, dt)
-                        self._start_sec = st_s
-                        self._dur_sec = dur
-                        self._pos_sec = min(dur, max(0.0, pos)) if dur > 0 else 0.0
+                    if has_tl:
                         if dur > 0:
-                            self.out.put(("progress", (min(1.0, max(0.0, self._pos_sec / dur)), self._pos_sec, dur)))
+                            self.out.put(("progress", (min(1.0, max(0.0, cur_pos / dur)), cur_pos, dur)))
                         else:
                             self.out.put(("progress", (0.0, 0.0, 0.0)))
-                    except Exception:
-                        pass
             except Exception as e:
                 write_log(f"SMTC: {e}")
             await asyncio.sleep(0.35)
@@ -1723,8 +1759,10 @@ class MediaWatcher:
         asyncio.run_coroutine_threadsafe(do(), self.loop)
 
 
-# ---------------------------------------------------------------- Окно настроек (4 вкладки)
+# ---------------------------------------------------------------- Окно настроек (простой и понятный интерфейс)
 class SettingsDialog:
+    MAIN_HOTKEY_KEYS = ("toggle", "play", "next", "prev", "vol_up", "vol_down")
+
     def __init__(self, app):
         self.app = app
         self.win = None
@@ -1733,6 +1771,190 @@ class SettingsDialog:
         self._ptt_poll_job = None
         self._rec_buttons = {}
         self._downloading_fck = False
+        self._active_tab = "look"
+        self._tab_canvases = {}
+        self._switch_widgets = []
+        self._pill_groups = []
+        self._chip_Refreshers = []
+        self._slider_refreshers = []
+        self._flow_frames = []
+        self._sw_img_on = None
+        self._sw_img_off = None
+        self._dpi_k = 1.0
+
+    @staticmethod
+    def _make_switch_pair(acc_hex):
+        w, h, ss = 38, 20, 4
+        W, H = w * ss, h * ss
+        pad = 2 * ss
+        d = H - pad * 2
+
+        img_off = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        dr_off = ImageDraw.Draw(img_off)
+        dr_off.rounded_rectangle((0, 0, W - 1, H - 1), H // 2, fill="#2b2e42", outline="#383c54", width=ss)
+        dr_off.ellipse((pad, pad, pad + d, pad + d), fill="#aeb2c6")
+
+        img_on = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        dr_on = ImageDraw.Draw(img_on)
+        dr_on.rounded_rectangle((0, 0, W - 1, H - 1), H // 2, fill=acc_hex)
+        kx = W - pad - d
+        dr_on.ellipse((kx, pad, kx + d, pad + d), fill="#14151e")
+
+        return (
+            ImageTk.PhotoImage(img_on.resize((w, h), Image.LANCZOS)),
+            ImageTk.PhotoImage(img_off.resize((w, h), Image.LANCZOS)),
+        )
+
+    def _rebuild_switch_images(self, acc_hex):
+        self._sw_img_on, self._sw_img_off = self._make_switch_pair(acc_hex)
+        for var, lbl in list(self._switch_widgets):
+            if lbl.winfo_exists():
+                lbl.configure(image=self._sw_img_on if var.get() else self._sw_img_off)
+
+    def _refresh_accent_ui(self):
+        if not (self.win and self.win.winfo_exists()):
+            return
+        acc = self.app.current_accent()
+        bg2, fg, dim = "#222433", "#f2f3f7", "#9497ab"
+        self._hdr_icon = ImageTk.PhotoImage(make_app_icon(28, acc))
+        if hasattr(self, "_hdr_icon_lbl") and self._hdr_icon_lbl.winfo_exists():
+            self._hdr_icon_lbl.configure(image=self._hdr_icon)
+        self._rebuild_switch_images(acc)
+        for k, b in self._tab_btns.items():
+            if b.winfo_exists():
+                if k == self._active_tab:
+                    b.configure(bg=acc, fg="#14151e")
+                else:
+                    b.configure(bg=bg2, fg=dim)
+        if hasattr(self, "_close_btn") and self._close_btn.winfo_exists():
+            self._close_btn.configure(bg=acc)
+        if hasattr(self, "_dl_fck_btn") and self._dl_fck_btn.winfo_exists() and not self._downloading_fck:
+            self._dl_fck_btn.configure(bg=acc)
+        if hasattr(self, "_ly_off_lbl") and self._ly_off_lbl.winfo_exists():
+            self._ly_off_lbl.configure(fg=acc)
+        if hasattr(self, "_delay_val_lbl") and self._delay_val_lbl.winfo_exists():
+            self._delay_val_lbl.configure(fg=acc)
+        for refresh_fn in list(self._pill_groups):
+            refresh_fn(acc)
+        for refresh_fn in list(self._chip_Refreshers):
+            refresh_fn(acc)
+        for refresh_fn in list(self._slider_refreshers):
+            refresh_fn(acc)
+
+    @staticmethod
+    def _bind_dynamic_wrap(lbl, watch_widget, pad=24, min_wrap=180):
+        def _upd(ev):
+            if ev.width > 60 and lbl.winfo_exists():
+                nw = max(min_wrap, ev.width - pad)
+                if int(lbl.cget("wraplength")) != nw:
+                    lbl.configure(wraplength=nw)
+        watch_widget.bind("<Configure>", _upd, add="+")
+
+    def _make_flow_frame(self, parent, bg, hgap=5, vgap=5, hint_w=540):
+        """Контейнер, который сам переносит плашки на следующую строку, чтобы ни одна кнопка не обрезалась."""
+        flow = tk.Frame(parent, bg=bg, height=28)
+        flow._hint_w = hint_w
+        flow._last_w = 0
+        flow._last_h = 0
+
+        def _relayout(avail_w=None):
+            if not flow.winfo_exists():
+                return
+            items = flow.winfo_children()
+            if not items:
+                return
+            if avail_w is None or avail_w <= 40:
+                cur_w = flow.winfo_width()
+                avail_w = cur_w if cur_w > 40 else flow._hint_w
+            cx, cy, row_h = 0, 0, 0
+            for ch in items:
+                bw = max(8, ch.winfo_reqwidth())
+                bh = max(8, ch.winfo_reqheight())
+                if cx > 0 and (cx + bw) > avail_w:
+                    cx = 0
+                    cy += row_h + vgap
+                    row_h = 0
+                ch.place(x=cx, y=cy)
+                cx += bw + hgap
+                if bh > row_h:
+                    row_h = bh
+            total_h = max(1, cy + row_h)
+            if total_h != flow._last_h:
+                flow._last_h = total_h
+                flow.configure(height=total_h)
+                if self.win and self.win.winfo_exists():
+                    self.win.after_idle(self._update_active_scroll)
+
+        def _on_cfg(ev):
+            if ev.width > 40 and ev.width != flow._last_w:
+                flow._last_w = ev.width
+                _relayout(ev.width)
+
+        flow.bind("<Configure>", _on_cfg)
+        flow.relayout = _relayout
+        self._flow_frames.append(_relayout)
+        return flow
+
+    def _make_slider(self, parent, min_v, max_v, init_v, on_change, card, bg2, acc, suffix="%", width=176):
+        """Контрастный кастомный ползунок с яркой шкалой акцента и белым бегунком (вместо слепого tk.Scale)."""
+        wrap = tk.Frame(parent, bg=card)
+        state = {"val": max(min_v, min(max_v, int(round(init_v))))}
+        W = int(round(width * min(1.35, max(1.0, self._dpi_k))))
+        H = 22
+        pad_x = 9
+        cy = H // 2
+
+        val_lbl = tk.Label(
+            wrap, text=f"{state['val']}{suffix}", bg=bg2, fg=acc,
+            font=("Segoe UI Semibold", 8), width=5, pady=2,
+        )
+        val_lbl.pack(side="right", padx=(7, 0))
+
+        cv = tk.Canvas(wrap, width=W, height=H, bg=card, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack(side="right")
+
+        cv.create_line(pad_x, cy, W - pad_x, cy, width=6, capstyle="round", fill="#2e334d")
+        fill_id = cv.create_line(pad_x, cy, pad_x + 1, cy, width=6, capstyle="round", fill=acc)
+        knob_id = cv.create_oval(0, 0, 0, 0, fill="#ffffff", outline=acc, width=2)
+
+        def _redraw(acc_now=None):
+            if not cv.winfo_exists():
+                return
+            ac = acc_now or self.app.current_accent()
+            span = max(1, max_v - min_v)
+            ratio = min(1.0, max(0.0, (state["val"] - min_v) / span))
+            kx = pad_x + (W - 2 * pad_x) * ratio
+            if kx > pad_x + 1.0:
+                cv.coords(fill_id, pad_x, cy, kx, cy)
+                cv.itemconfigure(fill_id, fill=ac, state="normal")
+            else:
+                cv.itemconfigure(fill_id, state="hidden")
+            r = 6.0
+            cv.coords(knob_id, kx - r, cy - r, kx + r, cy + r)
+            cv.itemconfigure(knob_id, outline=ac)
+            if val_lbl.winfo_exists():
+                val_lbl.configure(text=f"{state['val']}{suffix}", fg=ac)
+
+        def _from_mouse(ex):
+            ratio = min(1.0, max(0.0, (ex - pad_x) / max(1, W - 2 * pad_x)))
+            nv = int(round(min_v + ratio * (max_v - min_v)))
+            if nv != state["val"]:
+                state["val"] = nv
+                _redraw()
+                if on_change:
+                    on_change(nv)
+
+        cv.bind("<Button-1>", lambda e: _from_mouse(e.x))
+        cv.bind("<B1-Motion>", lambda e: _from_mouse(e.x))
+        _redraw(acc)
+
+        wrap.get = lambda: state["val"]
+        wrap.set = lambda v: (
+            state.__setitem__("val", max(min_v, min(max_v, int(round(v))))),
+            _redraw(),
+        )
+        self._slider_refreshers.append(_redraw)
+        return wrap
 
     def open(self):
         if self.win is not None and self.win.winfo_exists():
@@ -1746,91 +1968,337 @@ class SettingsDialog:
         dim = "#9497ab"
         acc = self.app.current_accent()
 
+        self._switch_widgets.clear()
+        self._pill_groups.clear()
+        self._chip_Refreshers.clear()
+        self._slider_refreshers.clear()
+        self._flow_frames.clear()
+        self._tab_canvases.clear()
+        self._sw_img_on, self._sw_img_off = self._make_switch_pair(acc)
+
         w = tk.Toplevel(self.app.root)
         self.win = w
         w.title(f"{APP_TITLE} — Настройки")
         w.configure(bg=bg)
-        w.resizable(False, False)
+        w.resizable(True, True)
         w.attributes("-topmost", True)
         w.protocol("WM_DELETE_WINDOW", self._close)
 
-        W = 548
-        H = min(768, max(680, w.winfo_screenheight() - 60))
-        sx = (w.winfo_screenwidth() - W) // 2
-        sy = max(12, (w.winfo_screenheight() - H) // 2)
+        try:
+            self._dpi_k = max(1.0, min(1.75, float(w.winfo_fpixels("1i")) / 96.0))
+        except Exception:
+            self._dpi_k = 1.0
+
+        sw_scr = max(800, w.winfo_screenwidth())
+        sh_scr = max(600, w.winfo_screenheight())
+        W = min(int(round(636 * self._dpi_k)), sw_scr - 44)
+        H = min(int(round(750 * self._dpi_k)), max(560, sh_scr - 64))
+        w.minsize(min(560, sw_scr - 60), min(500, sh_scr - 80))
+        sx = max(10, (sw_scr - W) // 2)
+        sy = max(14, (sh_scr - H) // 2)
         w.geometry(f"{W}x{H}+{sx}+{sy}")
 
-        hdr = tk.Frame(w, bg=bg, padx=18, pady=12)
+        # ---- Шапка (сначала упаковываем правые кнопки, чтобы их НИКОГДА не перекрывало!)
+        hdr = tk.Frame(w, bg=bg, padx=18, pady=11)
         hdr.pack(fill="x")
-        self._hdr_icon = ImageTk.PhotoImage(make_app_icon(28, acc))
-        tk.Label(hdr, image=self._hdr_icon, bg=bg).pack(side="left", padx=(0, 10))
-        th = tk.Frame(hdr, bg=bg)
-        th.pack(side="left")
-        hdr_family = "Monocraft" if self.app.has_monocraft else "Segoe UI Semibold"
-        tk.Label(th, text=APP_TITLE, bg=bg, fg=fg, font=(hdr_family, 11, "bold")).pack(anchor="w")
-        tk.Label(th, text="ЯМ • Spotify • ВК • YouTube Music • SoundCloud  |  Dota 2",
-                 bg=bg, fg=dim, font=("Segoe UI", 8)).pack(anchor="w")
 
         hdr_r = tk.Frame(hdr, bg=bg)
-        hdr_r.pack(side="right")
+        hdr_r.pack(side="right", padx=(10, 0))
         self._upd_btn = tk.Label(
-            hdr_r, text="🔄 Проверить обновы", bg=bg2, fg=fg,
+            hdr_r, text="🔄 Обновления", bg=bg2, fg=fg,
             font=("Segoe UI Semibold", 8), padx=9, pady=4, cursor="hand2",
         )
         self._upd_btn.pack(side="right")
         self._upd_btn.bind("<Button-1>", lambda e: self._on_upd_btn_click())
+
         gh_repo_btn = tk.Label(
             hdr_r, text="🌐 GitHub", bg=bg2, fg="#38bdf8",
             font=("Segoe UI Semibold", 8), padx=8, pady=4, cursor="hand2",
         )
-        gh_repo_btn.pack(side="right", padx=(0, 6))
+        gh_repo_btn.pack(side="right", padx=(0, 5))
         gh_repo_btn.bind("<Button-1>", lambda e: open_app_github_page())
+
+        self._help_btn = tk.Label(
+            hdr_r, text="❓ Шпаргалка", bg=bg2, fg="#fbbf24",
+            font=("Segoe UI Semibold", 8), padx=8, pady=4, cursor="hand2",
+        )
+        self._help_btn.pack(side="right", padx=(0, 5))
+        self._help_btn.bind("<Button-1>", lambda e: self._toggle_onboarding_banner())
         self.refresh_update_badge()
 
-        tab_bar = tk.Frame(w, bg=bg, padx=18)
-        tab_bar.pack(fill="x")
+        self._hdr_icon = ImageTk.PhotoImage(make_app_icon(28, acc))
+        self._hdr_icon_lbl = tk.Label(hdr, image=self._hdr_icon, bg=bg)
+        self._hdr_icon_lbl.pack(side="left", padx=(0, 10))
+        th = tk.Frame(hdr, bg=bg)
+        th.pack(side="left", fill="x", expand=True)
+        hdr_family = "Monocraft" if self.app.has_monocraft else "Segoe UI Semibold"
+        tk.Label(th, text=APP_TITLE, bg=bg, fg=fg, font=(hdr_family, 11, "bold"), anchor="w").pack(anchor="w")
+        hdr_sub = tk.Label(
+            th, text="Мини-плеер поверх Dota 2 и рабочего стола",
+            bg=bg, fg=dim, font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+        hdr_sub.pack(anchor="w", fill="x")
+        self._bind_dynamic_wrap(hdr_sub, th, pad=8, min_wrap=140)
+
+        # ---- Понятная карточка-шпаргалка для тех, кто зашёл впервые
+        self._tip_wrap = tk.Frame(w, bg=bg, padx=18)
+        self._tip_card = tk.Frame(
+            self._tip_wrap, bg="#1e2233", padx=12, pady=8,
+            highlightthickness=1, highlightbackground="#333956",
+        )
+        self._tip_card.pack(fill="x", pady=(0, 8))
+        tip_top = tk.Frame(self._tip_card, bg="#1e2233")
+        tip_top.pack(fill="x")
+        tip_hide = tk.Label(
+            tip_top, text="Понятно ✕", bg="#2a2f47", fg=fg,
+            font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2",
+        )
+        tip_hide.pack(side="right", padx=(8, 0))
+        tip_hide.bind("<Button-1>", lambda e: self._dismiss_onboarding())
+        tk.Label(
+            tip_top, text="👋 Впервые тут? Всё уже настроено и работает само:",
+            bg="#1e2233", fg="#fbbf24", font=("Segoe UI Semibold", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        for line in (
+            "• Включи музыку где угодно (Яндекс Музыка, Spotify, ВК, браузер) — громкость меняется только у музыки.",
+            "• Прямо в катке:  Ctrl + ←/→ переключает треки,  Ctrl + ↑/↓ меняет громкость,  Ctrl + Shift + S прячет плеер.",
+            "• Мышке в Доте не мешает: при наведении курсора плеер сам пропускает клики (с зажатым Ctrl — можно кликать).",
+        ):
+            bl = tk.Label(
+                self._tip_card, text=line, bg="#1e2233", fg="#d5d8e8",
+                font=("Segoe UI", 8), anchor="w", justify="left", wraplength=max(320, W - 76),
+            )
+            bl.pack(anchor="w", fill="x", pady=(2, 0))
+            self._bind_dynamic_wrap(bl, self._tip_card, pad=26, min_wrap=220)
+
+        # ---- Вкладки (с авто-переносом, чтобы все 4 вкладки всегда были видны на любом масштабе DPI)
+        self._tab_bar_wrap = tk.Frame(w, bg=bg, padx=18)
+        self._tab_bar_wrap.pack(fill="x")
+        self._tab_bar = self._make_flow_frame(self._tab_bar_wrap, bg, hgap=5, vgap=5, hint_w=max(420, W - 36))
+        self._tab_bar.pack(fill="x")
+        if not self.app.cfg.get("onboarding_dismissed", False):
+            self._tip_wrap.pack(fill="x", before=self._tab_bar_wrap)
+
+        # ---- Нижняя панель (упаковываем до body со side="bottom", чтобы футер никогда не вытеснялся!)
+        ftr = tk.Frame(w, bg=bg, padx=18, pady=9)
+        ftr.pack(fill="x", side="bottom")
+
+        self._close_btn = tk.Label(
+            ftr, text="Готово", bg=acc, fg="#14151e",
+            font=("Segoe UI Semibold", 9), padx=18, pady=5, cursor="hand2",
+        )
+        self._close_btn.pack(side="right")
+        self._close_btn.bind("<Button-1>", lambda e: self._close())
+
+        rst_all_btn = tk.Label(
+            ftr, text="↺ Сброс", bg=bg2, fg=dim,
+            font=("Segoe UI", 8), padx=9, pady=5, cursor="hand2",
+        )
+        rst_all_btn.pack(side="right", padx=(0, 8))
+        rst_all_btn.bind("<Button-1>", lambda e: self._reset_all_settings())
+
+        tk.Label(
+            ftr, text=f"v{APP_VERSION}  •  Нижнюю полоску плеера можно тянуть мышкой",
+            bg=bg, fg=dim, font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
         self._tabs = {}
         self._tab_btns = {}
-        body = tk.Frame(w, bg=bg, padx=18, pady=10)
+        body = tk.Frame(w, bg=bg, padx=18, pady=8)
         body.pack(fill="both", expand=True)
 
         tabs_spec = [
-            ("look", "Внешний вид"),
-            ("dota", "Dota 2 и фишки"),
-            ("keys", "Бинды клавиш"),
-            ("sys", "Источники и ПК"),
+            ("look", "🎨 Вид плеера"),
+            ("dota", "🎮 В игре (Dota 2)"),
+            ("keys", "⌨ Клавиши"),
+            ("sys", "⚙ Запуск и музыка"),
         ]
         for key, title in tabs_spec:
-            b = tk.Label(tab_bar, text=title, bg=bg2, fg=dim, font=("Segoe UI Semibold", 9),
-                         padx=10, pady=6, cursor="hand2")
-            b.pack(side="left", padx=(0, 5))
-            b.bind("<Button-1>", lambda e, k=key: self._switch_tab(k, acc, bg2, fg, dim))
+            b = tk.Label(
+                self._tab_bar, text=title, bg=bg2, fg=dim,
+                font=("Segoe UI Semibold", 9), padx=11, pady=6, cursor="hand2",
+            )
+            b.bind("<Button-1>", lambda e, k=key: self._switch_tab(k))
             self._tab_btns[key] = b
-            f = tk.Frame(body, bg=bg)
-            self._tabs[key] = f
 
-        self._build_look_tab(self._tabs["look"], card, bg2, fg, dim, acc)
-        self._build_dota_tab(self._tabs["dota"], card, bg2, fg, dim, acc)
-        self._build_keys_tab(self._tabs["keys"], card, bg2, fg, dim, acc)
-        self._build_sys_tab(self._tabs["sys"], card, bg2, fg, dim, acc)
+            outer, inner, cv = self._create_scrollable_tab(body, bg)
+            self._tabs[key] = outer
+            self._tab_canvases[key] = (cv, inner)
+        self._tab_bar.relayout()
 
-        ftr = tk.Frame(w, bg=bg, padx=18, pady=10)
-        ftr.pack(fill="x", side="bottom")
-        tk.Label(ftr, text=f"v{APP_VERSION} • Полоску внизу плеера можно тянуть мышкой для перемотки",
-                 bg=bg, fg=dim, font=("Segoe UI", 8)).pack(side="left")
-        close_btn = tk.Label(ftr, text="Готово", bg=acc, fg="#14151e",
-                             font=("Segoe UI Semibold", 9), padx=16, pady=5, cursor="hand2")
-        close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda e: self._close())
+        self._build_look_tab(self._tab_canvases["look"][1], card, bg2, fg, dim, acc)
+        self._build_dota_tab(self._tab_canvases["dota"][1], card, bg2, fg, dim, acc)
+        self._build_keys_tab(self._tab_canvases["keys"][1], card, bg2, fg, dim, acc)
+        self._build_sys_tab(self._tab_canvases["sys"][1], card, bg2, fg, dim, acc)
 
         w.bind("<KeyPress>", self._on_key_press)
-        self._switch_tab("look", acc, bg2, fg, dim)
+        w.bind("<MouseWheel>", self._on_mousewheel)
+        self._switch_tab("look")
         w.update_idletasks()
+        for relayout_fn in list(self._flow_frames):
+            relayout_fn()
+        w.update_idletasks()
+        self._update_active_scroll()
         apply_win11_corners(user32.GetParent(w.winfo_id()) or w.winfo_id(), bg2)
 
-    def _switch_tab(self, active_key, acc, bg2, fg, dim):
+    def _toggle_onboarding_banner(self):
+        if not (self.win and self.win.winfo_exists()):
+            return
+        if self._tip_wrap.winfo_ismapped():
+            self._dismiss_onboarding()
+        else:
+            self.app.cfg["onboarding_dismissed"] = False
+            save_config(self.app.cfg)
+            self._tip_wrap.pack(fill="x", before=self._tab_bar_wrap)
+            self._update_active_scroll()
+
+    def _dismiss_onboarding(self):
+        self.app.cfg["onboarding_dismissed"] = True
+        save_config(self.app.cfg)
+        if hasattr(self, "_tip_wrap") and self._tip_wrap.winfo_exists():
+            self._tip_wrap.pack_forget()
+            self._update_active_scroll()
+
+    def _create_scrollable_tab(self, parent, bg):
+        outer = tk.Frame(parent, bg=bg)
+        cv = tk.Canvas(outer, bg=bg, highlightthickness=0, bd=0)
+        sb = tk.Canvas(outer, width=8, bg="#191b26", highlightthickness=0, bd=0, cursor="hand2")
+        thumb_id = sb.create_line(4, 6, 4, 40, width=5, capstyle="round", fill="#3d4363")
+        sb_state = {"first": 0.0, "last": 1.0, "drag_y": None, "drag_first": 0.0, "hover": False}
+
+        def _redraw_sb(_ev=None):
+            if not sb.winfo_exists():
+                return
+            sh = max(24, sb.winfo_height())
+            pad = 4
+            usable = max(12, sh - pad * 2)
+            f0 = max(0.0, min(1.0, sb_state["first"]))
+            f1 = max(f0 + 0.05, min(1.0, sb_state["last"]))
+            y0 = pad + usable * f0
+            y1 = max(y0 + 18, min(sh - pad, pad + usable * f1))
+            col = self.app.current_accent() if (sb_state["drag_y"] is not None or sb_state["hover"]) else "#3d4363"
+            sb.coords(thumb_id, 4, y0, 4, y1)
+            sb.itemconfigure(thumb_id, fill=col)
+
+        def _on_yscroll(first, last):
+            sb_state["first"] = float(first)
+            sb_state["last"] = float(last)
+            _redraw_sb()
+
+        def _sb_press(ev):
+            sh = max(24, sb.winfo_height())
+            pad = 4
+            usable = max(12, sh - pad * 2)
+            y0 = pad + usable * sb_state["first"]
+            y1 = max(y0 + 18, pad + usable * sb_state["last"])
+            if not (y0 <= ev.y <= y1):
+                span = max(0.05, sb_state["last"] - sb_state["first"])
+                target = ((ev.y - pad) / usable) - span / 2.0
+                cv.yview_moveto(max(0.0, min(1.0 - span, target)))
+            sb_state["drag_y"] = ev.y
+            sb_state["drag_first"] = sb_state["first"]
+            _redraw_sb()
+
+        def _sb_drag(ev):
+            if sb_state["drag_y"] is None:
+                return
+            usable = max(12, max(24, sb.winfo_height()) - 8)
+            cv.yview_moveto(max(0.0, min(1.0, sb_state["drag_first"] + (ev.y - sb_state["drag_y"]) / usable)))
+
+        def _sb_release(_ev):
+            sb_state["drag_y"] = None
+            _redraw_sb()
+
+        sb.bind("<Configure>", _redraw_sb)
+        sb.bind("<Enter>", lambda e: (sb_state.__setitem__("hover", True), _redraw_sb()))
+        sb.bind("<Leave>", lambda e: (sb_state.__setitem__("hover", False), _redraw_sb()))
+        sb.bind("<Button-1>", _sb_press)
+        sb.bind("<B1-Motion>", _sb_drag)
+        sb.bind("<ButtonRelease-1>", _sb_release)
+
+        inner = tk.Frame(cv, bg=bg)
+        win_id = cv.create_window((0, 0), window=inner, anchor="nw")
+        cv.pack(side="left", fill="both", expand=True)
+
+        def _sync_scroll(_event=None):
+            if not cv.winfo_exists():
+                return
+            cv.update_idletasks()
+            req_h = inner.winfo_reqheight()
+            vis_h = max(1, cv.winfo_height())
+            if req_h > vis_h + 4:
+                if not sb.winfo_ismapped():
+                    sb.pack(side="right", fill="y", padx=(6, 0), before=cv)
+                    cv.update_idletasks()
+                    req_h = inner.winfo_reqheight()
+                    vis_h = max(1, cv.winfo_height())
+            else:
+                if sb.winfo_ismapped():
+                    sb.pack_forget()
+                    cv.update_idletasks()
+                cv.yview_moveto(0.0)
+            cv.configure(scrollregion=(0, 0, max(1, cv.winfo_width()), max(req_h, vis_h)))
+            _redraw_sb()
+
+        def _on_cv_cfg(ev):
+            cv.itemconfigure(win_id, width=ev.width)
+            _sync_scroll()
+
+        inner.bind("<Configure>", _sync_scroll)
+        cv.bind("<Configure>", _on_cv_cfg)
+        cv.configure(yscrollcommand=_on_yscroll)
+        outer._sync_scroll = _sync_scroll
+        return outer, inner, cv
+
+    def _update_active_scroll(self):
+        outer = self._tabs.get(self._active_tab)
+        if outer and hasattr(outer, "_sync_scroll"):
+            outer._sync_scroll()
+
+    def _reveal_widget_in_active_tab(self, target):
+        """Если пользователь раскрыл нижний спойлер настроек — мягко прокручиваем вниз, чтобы все его пункты сразу были видны."""
+        if not (self.win and self.win.winfo_exists() and target.winfo_exists()):
+            return
+        self.win.update_idletasks()
+        for relayout_fn in list(self._flow_frames):
+            relayout_fn()
+        self.win.update_idletasks()
+        self._update_active_scroll()
+        pair = self._tab_canvases.get(self._active_tab)
+        if not pair:
+            return
+        cv, inner = pair
+        total_h = max(1, inner.winfo_reqheight())
+        vis_h = max(1, cv.winfo_height())
+        if total_h <= vis_h + 4:
+            return
+        w_top = target.winfo_rooty() - inner.winfo_rooty()
+        w_bot = w_top + target.winfo_height()
+        cur_top = cv.yview()[0] * total_h
+        if w_bot > cur_top + vis_h - 6:
+            goal_top = min(max(0, w_top - 8), max(cur_top, w_bot - vis_h + 14))
+            cv.yview_moveto(max(0.0, min(1.0, goal_top / total_h)))
+
+    def _on_mousewheel(self, event):
+        if not (self.win and self.win.winfo_exists()):
+            return
+        pair = self._tab_canvases.get(self._active_tab)
+        if not pair:
+            return
+        cv, inner = pair
+        if inner.winfo_reqheight() <= cv.winfo_height() + 4:
+            return
+        steps = -1 * int(event.delta / 120) if event.delta else 0
+        if steps:
+            cv.yview_scroll(steps, "units")
+
+    def _switch_tab(self, active_key):
         self._cancel_recording()
         self._stop_ptt_rec()
+        self._active_tab = active_key
+        acc = self.app.current_accent()
+        bg2, dim = "#222433", "#9497ab"
         for k, f in self._tabs.items():
             f.pack_forget()
             b = self._tab_btns[k]
@@ -1840,325 +2308,539 @@ class SettingsDialog:
                 b.configure(bg=bg2, fg=dim)
         self._tabs[active_key].pack(fill="both", expand=True)
 
-    def _section(self, parent, title, card, fg):
-        box = tk.Frame(parent, bg=card, padx=11, pady=6, highlightthickness=1,
-                       highlightbackground="#282a3a")
-        box.pack(fill="x", pady=(0, 6))
-        tk.Label(box, text=title, bg=card, fg=fg, font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(0, 4))
+        def _after_tab():
+            if not (self.win and self.win.winfo_exists()):
+                return
+            self.win.update_idletasks()
+            for relayout_fn in list(self._flow_frames):
+                relayout_fn()
+            self._update_active_scroll()
+
+        self.win.after(10, _after_tab)
+
+    def _section(self, parent, title, card, fg, subtitle=None, dim="#9497ab"):
+        box = tk.Frame(
+            parent, bg=card, padx=12, pady=8,
+            highlightthickness=1, highlightbackground="#26293a",
+        )
+        box.pack(fill="x", pady=(0, 7))
+        tk.Label(box, text=title, bg=card, fg=fg, font=("Segoe UI Semibold", 9), anchor="w").pack(anchor="w")
+        if subtitle:
+            sub_lbl = tk.Label(
+                box, text=subtitle, bg=card, fg=dim,
+                font=("Segoe UI", 8), anchor="w", justify="left", wraplength=540,
+            )
+            sub_lbl.pack(anchor="w", fill="x", pady=(1, 5))
+            self._bind_dynamic_wrap(sub_lbl, box, pad=26, min_wrap=200)
+        else:
+            tk.Frame(box, bg=card, height=4).pack(fill="x")
         return box
 
-    # ---- Вкладка 1: Внешний вид
+    def _toggle_row(self, parent, title, subtitle, var, on_change, card, fg, dim, pad_top=3):
+        row = tk.Frame(parent, bg=card)
+        row.pack(fill="x", pady=(pad_top, 2))
+        sw_lbl = tk.Label(
+            row, image=self._sw_img_on if var.get() else self._sw_img_off,
+            bg=card, cursor="hand2",
+        )
+        sw_lbl.pack(side="right", padx=(10, 0), anchor="n", pady=(2, 0))
+
+        txt_col = tk.Frame(row, bg=card)
+        txt_col.pack(side="left", fill="x", expand=True)
+        t_lbl = tk.Label(
+            txt_col, text=title, bg=card, fg=fg,
+            font=("Segoe UI Semibold", 8), anchor="w", justify="left", cursor="hand2",
+        )
+        t_lbl.pack(anchor="w", fill="x")
+        self._bind_dynamic_wrap(t_lbl, txt_col, pad=8, min_wrap=160)
+        if subtitle:
+            s_lbl = tk.Label(
+                txt_col, text=subtitle, bg=card, fg=dim,
+                font=("Segoe UI", 8), anchor="w", justify="left", wraplength=480, cursor="hand2",
+            )
+            s_lbl.pack(anchor="w", fill="x")
+            self._bind_dynamic_wrap(s_lbl, txt_col, pad=8, min_wrap=160)
+        else:
+            s_lbl = None
+
+        def _refresh_img(*_args):
+            if sw_lbl.winfo_exists():
+                sw_lbl.configure(image=self._sw_img_on if var.get() else self._sw_img_off)
+
+        def _on_click(_e=None):
+            var.set(not bool(var.get()))
+            _refresh_img()
+            if on_change:
+                on_change()
+
+        var.trace_add("write", _refresh_img)
+        self._switch_widgets.append((var, sw_lbl))
+        for wdg in (sw_lbl, t_lbl, s_lbl):
+            if wdg is not None:
+                wdg.bind("<Button-1>", _on_click)
+        return row
+
+    def _pill_selector(self, parent, var, options, on_change, card, bg2, fg, container=None, hint_w=500):
+        wrap = container if container is not None else self._make_flow_frame(parent, card, hgap=5, vgap=5, hint_w=hint_w)
+        btns = {}
+
+        def _refresh(acc_now=None):
+            ac = acc_now or self.app.current_accent()
+            cur = var.get()
+            for val, b in btns.items():
+                if not b.winfo_exists():
+                    continue
+                if val == cur:
+                    b.configure(bg=ac, fg="#14151e")
+                else:
+                    b.configure(bg=bg2, fg=fg)
+
+        def _pick(val):
+            var.set(val)
+            _refresh()
+            if on_change:
+                on_change()
+
+        for val, text in options:
+            b = tk.Label(
+                wrap, text=text, bg=bg2, fg=fg,
+                font=("Segoe UI Semibold", 8), padx=9, pady=4, cursor="hand2",
+            )
+            b.bind("<Button-1>", lambda e, v=val: _pick(v))
+            btns[val] = b
+
+        _refresh()
+        if hasattr(wrap, "relayout"):
+            wrap.relayout()
+        self._pill_groups.append(_refresh)
+        return wrap
+
+    def _collapsible(self, parent, title_closed, title_open, card, bg2, fg, dim):
+        holder = tk.Frame(parent, bg=parent.cget("bg"))
+        holder.pack(fill="x", pady=(1, 6))
+        hdr_btn = tk.Label(
+            holder, text=f"▸  {title_closed}", bg=bg2, fg=dim,
+            font=("Segoe UI Semibold", 8), padx=11, pady=6, anchor="w", justify="left", cursor="hand2",
+        )
+        hdr_btn.pack(fill="x")
+        self._bind_dynamic_wrap(hdr_btn, holder, pad=24, min_wrap=200)
+        content = tk.Frame(
+            holder, bg=card, padx=12, pady=8,
+            highlightthickness=1, highlightbackground="#26293a",
+        )
+        state = {"open": False}
+
+        def _toggle(_e=None):
+            state["open"] = not state["open"]
+            if state["open"]:
+                hdr_btn.configure(text=f"▾  {title_open}", fg=fg)
+                content.pack(fill="x", pady=(3, 0))
+                self.win.after(15, lambda: self._reveal_widget_in_active_tab(holder))
+            else:
+                hdr_btn.configure(text=f"▸  {title_closed}", fg=dim)
+                content.pack_forget()
+                self._update_active_scroll()
+
+        hdr_btn.bind("<Button-1>", _toggle)
+        return content
+
+    # ---- Вкладка 1: Вид плеера
     def _build_look_tab(self, parent, card, bg2, fg, dim, acc):
         cfg = self.app.cfg
 
-        s1 = self._section(parent, "Формат мини-плеера и быстрая позиция", card, fg)
-        st_row = tk.Frame(s1, bg=card)
-        st_row.pack(fill="x")
+        s1 = self._section(
+            parent, "Размер и расположение плеера", card, fg,
+            subtitle="Выбери удобный размер или перетащи сам плеер мышкой в любое место экрана.",
+            dim=dim,
+        )
         self._style_var = tk.StringVar(value=cfg.get("style", "compact"))
-        for code, label in [
-            ("compact", "Компактный"),
-            ("mini", "Мини-пилюля"),
-            ("hud", "HUD-плашка"),
-        ]:
-            tk.Radiobutton(
-                st_row, text=label, variable=self._style_var, value=code,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_look,
-            ).pack(side="left", padx=(0, 10))
+        st_pills = self._pill_selector(
+            s1, self._style_var,
+            [
+                ("compact", "Стандартный (с кнопками)"),
+                ("mini", "Мини-полоска"),
+                ("hud", "Только трек"),
+            ],
+            self._apply_look, card, bg2, fg,
+        )
+        st_pills.pack(fill="x", pady=(0, 7))
 
-        pos_row = tk.Frame(s1, bg=card)
-        pos_row.pack(fill="x", pady=(4, 0))
-        tk.Label(pos_row, text="Позиция:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left", padx=(0, 6))
+        tk.Label(
+            s1, text="Быстро поставить на экран:", bg=card, fg=dim, font=("Segoe UI", 8), anchor="w",
+        ).pack(anchor="w", pady=(0, 3))
+        pos_flow = self._make_flow_frame(s1, card, hgap=5, vgap=5, hint_w=540)
+        pos_flow.pack(fill="x")
         for pcode, plbl in POSITION_PRESETS:
             pb = tk.Label(
-                pos_row, text=plbl, bg=bg2, fg=fg, font=("Segoe UI", 8),
-                padx=6, pady=2, cursor="hand2",
+                pos_flow, text=plbl, bg=bg2, fg=fg, font=("Segoe UI", 8),
+                padx=8, pady=4, cursor="hand2",
             )
-            pb.pack(side="left", padx=(0, 4))
             pb.bind("<Button-1>", lambda e, c=pcode: self.app.apply_position_preset(c))
+            pb.bind("<Enter>", lambda e, b=pb: b.configure(bg="#2d3045"))
+            pb.bind("<Leave>", lambda e, b=pb: b.configure(bg=bg2))
+        pos_flow.relayout()
 
-        s2 = self._section(parent, "Фон, обои и цвет акцента", card, fg)
+        s2 = self._section(parent, "Цвета, фон и шрифт", card, fg, dim=dim)
         sw_row = tk.Frame(s2, bg=card)
-        sw_row.pack(fill="x", pady=(0, 4))
-        tk.Label(sw_row, text="Акцент:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
-        self._swatches = {}
-        is_cham = bool(cfg.get("chameleon", True))
-        for name, hex_c in ACCENT_PRESETS:
-            c = tk.Canvas(sw_row, width=20, height=20, bg=card, highlightthickness=0, cursor="hand2")
-            c.pack(side="left", padx=2)
-            ring = "#ffffff" if (not is_cham and hex_c.lower() == cfg.get("accent", "").lower()) else card
-            c.create_oval(2, 2, 18, 18, fill=hex_c, outline=ring, width=2, tags="dot")
-            c.bind("<Button-1>", lambda e, hc=hex_c: self._pick_accent(hc, card))
-            self._swatches[hex_c.lower()] = c
+        sw_row.pack(fill="x", pady=(0, 6))
+        tk.Label(sw_row, text="Цвет:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(
+            side="left", anchor="n", pady=(3, 0)
+        )
+        sw_flow = self._make_flow_frame(sw_row, card, hgap=6, vgap=5, hint_w=460)
+        sw_flow.pack(side="left", fill="x", expand=True)
 
+        is_cham = bool(cfg.get("chameleon", True))
         self._cham_btn = tk.Label(
-            sw_row, text="🌈 Под обложку",
+            sw_flow, text="🌈 Под обложку",
             bg=acc if is_cham else bg2,
             fg="#14151e" if is_cham else fg,
-            font=("Segoe UI Semibold", 8), padx=8, pady=2, cursor="hand2",
+            font=("Segoe UI Semibold", 8), padx=9, pady=3, cursor="hand2",
         )
-        self._cham_btn.pack(side="left", padx=(6, 0))
         self._cham_btn.bind("<Button-1>", lambda e: self._enable_chameleon(card))
 
-        bg_row = tk.Frame(s2, bg=card)
-        bg_row.pack(fill="x", pady=(0, 3))
-        tk.Label(bg_row, text="Фон:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
-        self._bg_var = tk.StringVar(value=cfg.get("bg_theme", "Обои"))
-        for name, _, _ in BG_PRESETS:
-            tk.Radiobutton(
-                bg_row, text=name, variable=self._bg_var, value=name,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_look,
-            ).pack(side="left", padx=(0, 6))
+        self._swatches = {}
+        for _name, hex_c in ACCENT_PRESETS:
+            c = tk.Canvas(sw_flow, width=22, height=22, bg=card, highlightthickness=0, cursor="hand2")
+            ring = "#ffffff" if (not is_cham and hex_c.lower() == cfg.get("accent", "").lower()) else card
+            c.create_oval(2, 2, 20, 20, fill=hex_c, outline=ring, width=2, tags="dot")
+            c.bind("<Button-1>", lambda e, hc=hex_c: self._pick_accent(hc, card))
+            self._swatches[hex_c.lower()] = c
+        sw_flow.relayout()
 
-        wp_row = tk.Frame(s2, bg=card)
-        wp_row.pack(fill="x", pady=(0, 3))
-        tk.Label(wp_row, text="Картинка:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
-        wp_pick = tk.Label(wp_row, text="Свои обои…", bg=bg2, fg=fg, font=("Segoe UI", 8),
-                           padx=8, pady=2, cursor="hand2")
-        wp_pick.pack(side="left", padx=(0, 6))
+        bg_row = tk.Frame(s2, bg=card)
+        bg_row.pack(fill="x", pady=(0, 6))
+        tk.Label(bg_row, text="Фон:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(
+            side="left", anchor="n", pady=(4, 0)
+        )
+        bg_flow = self._make_flow_frame(bg_row, card, hgap=5, vgap=5, hint_w=460)
+        bg_flow.pack(side="left", fill="x", expand=True)
+        self._bg_var = tk.StringVar(value=cfg.get("bg_theme", "Обои"))
+        self._pill_selector(
+            bg_row, self._bg_var,
+            [
+                ("Обои", "Картинка"),
+                ("Графит", "Тёмный"),
+                ("OLED Чёрный", "Чёрный"),
+                ("Тёмный индиго", "Синий"),
+            ],
+            self._apply_look, card, bg2, fg, container=bg_flow,
+        )
+        wp_pick = tk.Label(bg_flow, text="🖼 Своя…", bg=bg2, fg=fg, font=("Segoe UI", 8), padx=8, pady=4, cursor="hand2")
         wp_pick.bind("<Button-1>", lambda e: self._pick_wallpaper())
-        wp_def = tk.Label(wp_row, text="Встроенные обои", bg=bg2, fg=dim, font=("Segoe UI", 8),
-                          padx=8, pady=2, cursor="hand2")
-        wp_def.pack(side="left")
+        wp_def = tk.Label(bg_flow, text="Стандартная", bg=bg2, fg=dim, font=("Segoe UI", 8), padx=8, pady=4, cursor="hand2")
         wp_def.bind("<Button-1>", lambda e: self._reset_wallpaper())
+        bg_flow.relayout()
 
         fnt_row = tk.Frame(s2, bg=card)
         fnt_row.pack(fill="x")
-        tk.Label(fnt_row, text="Шрифт:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(side="left")
+        tk.Label(fnt_row, text="Шрифт:", bg=card, fg=dim, font=("Segoe UI", 8), width=8, anchor="w").pack(
+            side="left", anchor="n", pady=(4, 0)
+        )
         self._font_var = tk.StringVar(value=cfg.get("font_mode", "minecraft"))
-        for code, lbl in [("minecraft", "Minecraft (пиксельный)"), ("modern", "Стандартный")]:
-            tk.Radiobutton(
-                fnt_row, text=lbl, variable=self._font_var, value=code,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_look,
-            ).pack(side="left", padx=(0, 10))
+        fnt_pills = self._pill_selector(
+            fnt_row, self._font_var,
+            [("minecraft", "Пиксельный (Minecraft)"), ("modern", "Обычный гладкий")],
+            self._apply_look, card, bg2, fg, hint_w=460,
+        )
+        fnt_pills.pack(side="left", fill="x", expand=True)
 
-        s_widgets = self._section(parent, "Виджеты на карточке (любую функцию можно отключить)", card, fg)
-        wg_grid = tk.Frame(s_widgets, bg=card)
-        wg_grid.pack(fill="x")
-        wg_grid.columnconfigure(0, weight=1)
-        wg_grid.columnconfigure(1, weight=1)
-
-        self._clock_var = tk.BooleanVar(value=bool(cfg.get("show_clock", True)))
-        tk.Checkbutton(
-            wg_grid, text="Реальное время (часы)",
-            variable=self._clock_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_show_clock(self._clock_var.get(), notify=False),
-        ).grid(row=0, column=0, sticky="w", pady=1)
+        s_widgets = self._section(
+            parent, "Что показывать на плеере", card, fg,
+            subtitle="Всё лишнее можно выключить в один клик — плеер станет ещё минималистичнее.",
+            dim=dim,
+        )
+        self._lyrics_var = tk.BooleanVar(value=bool(cfg.get("show_lyrics", True)))
+        self._toggle_row(
+            s_widgets, "🎤 Живой текст песни (караоке)",
+            "Слова трека плавно появляются прямо на плеере в такт музыке",
+            self._lyrics_var, lambda: self.app.set_show_lyrics(self._lyrics_var.get(), notify=False),
+            card, fg, dim, pad_top=0,
+        )
 
         self._eq_var = tk.BooleanVar(value=bool(cfg.get("show_eq", True)))
-        tk.Checkbutton(
-            wg_grid, text="Живой эквалайзер в такт музыке",
-            variable=self._eq_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_show_eq(self._eq_var.get(), notify=False),
-        ).grid(row=0, column=1, sticky="w", pady=1)
+        self._toggle_row(
+            s_widgets, "📊 Эквалайзер",
+            "Анимированные полоски справа от названия прыгают под бит",
+            self._eq_var, lambda: self.app.set_show_eq(self._eq_var.get(), notify=False),
+            card, fg, dim,
+        )
 
-        self._lyrics_var = tk.BooleanVar(value=bool(cfg.get("show_lyrics", True)))
-        tk.Checkbutton(
-            wg_grid, text="Караоке-строка текста песни",
-            variable=self._lyrics_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_show_lyrics(self._lyrics_var.get(), notify=False),
-        ).grid(row=1, column=0, sticky="w", pady=1)
+        self._clock_var = tk.BooleanVar(value=bool(cfg.get("show_clock", True)))
+        self._toggle_row(
+            s_widgets, "🕒 Текущее время (часы)",
+            "Показывает реальное время на карточке (клик по часам включает секунды)",
+            self._clock_var, lambda: self.app.set_show_clock(self._clock_var.get(), notify=False),
+            card, fg, dim,
+        )
 
         self._hist_var = tk.BooleanVar(value=bool(cfg.get("history_enabled", True)))
-        tk.Checkbutton(
-            wg_grid, text="История треков по клику обложки",
-            variable=self._hist_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_history_enabled(self._hist_var.get(), notify=False),
-        ).grid(row=1, column=1, sticky="w", pady=1)
-
-        s3 = self._section(parent, "Прозрачность, магнит краёв и всплытие", card, fg)
-        r_alpha = tk.Frame(s3, bg=card)
-        r_alpha.pack(fill="x", pady=0)
-        tk.Label(r_alpha, text="Непрозрачность:", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
-        self._alpha_scale = tk.Scale(
-            r_alpha, from_=45, to=100, orient="horizontal", bg=card, fg=fg,
-            troughcolor=bg2, highlightthickness=0, bd=0, showvalue=True, length=210,
-            command=lambda v: self._on_alpha_slide(int(v)),
+        self._toggle_row(
+            s_widgets, "🕘 История треков по клику на обложку",
+            "Нажми на обложку альбома, чтобы посмотреть последние 15 песен",
+            self._hist_var, lambda: self.app.set_history_enabled(self._hist_var.get(), notify=False),
+            card, fg, dim,
         )
-        self._alpha_scale.set(int(round(cfg.get("alpha", 0.93) * 100)))
+
+        adv = self._collapsible(
+            parent,
+            "Тонкая настройка вида (прозрачность, подгон текста, закрепление…)",
+            "Тонкая настройка вида",
+            card, bg2, fg, dim,
+        )
+
+        r_alpha = tk.Frame(adv, bg=card)
+        r_alpha.pack(fill="x", pady=(0, 6))
+        self._alpha_scale = self._make_slider(
+            r_alpha, 45, 100, int(round(cfg.get("alpha", 0.93) * 100)),
+            self._on_alpha_slide, card, bg2, acc, suffix="%",
+        )
         self._alpha_scale.pack(side="right")
+        tk.Label(
+            r_alpha, text="Непрозрачность окна:", bg=card, fg=fg, font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
 
-        r_step = tk.Frame(s3, bg=card)
-        r_step.pack(fill="x", pady=1)
-        tk.Label(r_step, text="Шаг громкости:", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
+        ly_row = tk.Frame(adv, bg=card)
+        ly_row.pack(fill="x", pady=(2, 6))
+
+        def _fmt_off(ms):
+            return f"{int(ms) / 1000.0:+.2f}с"
+
+        ly_ctrls = tk.Frame(ly_row, bg=card)
+        ly_ctrls.pack(side="right", padx=(8, 0))
+
+        self._ly_off_lbl = tk.Label(
+            ly_ctrls, text=_fmt_off(cfg.get("lyric_offset_ms", 320)),
+            bg=card, fg=acc, font=("Segoe UI Semibold", 8), width=7,
+        )
+
+        def _shift_ly_off(delta_ms=None, reset=False):
+            if reset:
+                cur_ms = 320
+            else:
+                cur_ms = max(-1500, min(1500, int(self.app.cfg.get("lyric_offset_ms", 320)) + int(delta_ms or 0)))
+            self.app.set_lyric_offset_ms(cur_ms)
+            if hasattr(self, "_ly_off_lbl") and self._ly_off_lbl.winfo_exists():
+                self._ly_off_lbl.configure(text=_fmt_off(cur_ms))
+
+        minus_ly = tk.Label(ly_ctrls, text="−0.1с", bg=bg2, fg=fg, font=("Segoe UI", 8), padx=7, pady=3, cursor="hand2")
+        minus_ly.pack(side="left")
+        minus_ly.bind("<Button-1>", lambda e: _shift_ly_off(-100))
+
+        self._ly_off_lbl.pack(side="left", padx=2)
+
+        plus_ly = tk.Label(ly_ctrls, text="+0.1с", bg=bg2, fg=fg, font=("Segoe UI", 8), padx=7, pady=3, cursor="hand2")
+        plus_ly.pack(side="left", padx=(0, 4))
+        plus_ly.bind("<Button-1>", lambda e: _shift_ly_off(100))
+
+        rst_ly = tk.Label(ly_ctrls, text="Сброс", bg=bg2, fg=dim, font=("Segoe UI", 8), padx=7, pady=3, cursor="hand2")
+        rst_ly.pack(side="left")
+        rst_ly.bind("<Button-1>", lambda e: _shift_ly_off(reset=True))
+
+        ly_txt = tk.Label(
+            ly_row, text="Подгон текста караоке (если спешит / отстаёт):",
+            bg=card, fg=fg, font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+        ly_txt.pack(side="left", fill="x", expand=True)
+        self._bind_dynamic_wrap(ly_txt, ly_row, pad=210, min_wrap=140)
+
+        r_step = tk.Frame(adv, bg=card)
+        r_step.pack(fill="x", pady=(2, 6))
+        tk.Label(r_step, text="Шаг изменения громкости:", bg=card, fg=fg, font=("Segoe UI", 8)).pack(
+            side="left", anchor="n", pady=(4, 0), padx=(0, 10)
+        )
         self._step_var = tk.IntVar(value=int(cfg.get("volume_step", 5)))
-        for st in (2, 5, 10):
-            tk.Radiobutton(
-                r_step, text=f"{st}%", variable=self._step_var, value=st,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_behavior,
-            ).pack(side="left", padx=(0, 8))
+        self._pill_selector(
+            r_step, self._step_var, [(2, "2%"), (5, "5%"), (10, "10%")],
+            self._apply_behavior, card, bg2, fg, hint_w=300,
+        ).pack(side="left", fill="x", expand=True)
 
-        r_flash = tk.Frame(s3, bg=card)
-        r_flash.pack(fill="x", pady=1)
-        tk.Label(r_flash, text="Всплытие (скрытый):", bg=card, fg=dim, font=("Segoe UI", 8), width=18, anchor="w").pack(side="left")
+        r_flash = tk.Frame(adv, bg=card)
+        r_flash.pack(fill="x", pady=(0, 6))
+        tk.Label(r_flash, text="Показ при новом треке (когда скрыт):", bg=card, fg=fg, font=("Segoe UI", 8)).pack(
+            side="left", anchor="n", pady=(4, 0), padx=(0, 10)
+        )
         self._flash_var = tk.DoubleVar(value=float(cfg.get("flash_seconds", 2.5)))
-        for val, lbl in [(0.0, "Выкл"), (1.5, "1.5 с"), (2.5, "2.5 с"), (4.0, "4 с")]:
-            tk.Radiobutton(
-                r_flash, text=lbl, variable=self._flash_var, value=val,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._apply_behavior,
-            ).pack(side="left", padx=(0, 6))
+        self._pill_selector(
+            r_flash, self._flash_var,
+            [(0.0, "Выкл"), (1.5, "1.5 с"), (2.5, "2.5 с"), (4.0, "4 с")],
+            self._apply_behavior, card, bg2, fg, hint_w=300,
+        ).pack(side="left", fill="x", expand=True)
 
-        bh_row = tk.Frame(s3, bg=card)
-        bh_row.pack(fill="x", pady=(2, 0))
         self._snap_var = tk.BooleanVar(value=bool(cfg.get("snap_edges", True)))
-        tk.Checkbutton(
-            bh_row, text="Примагничивать к краям экрана",
-            variable=self._snap_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._apply_behavior,
-        ).pack(side="left", padx=(0, 14))
+        self._toggle_row(
+            adv, "Примагничивать к краям экрана",
+            "Помогает ровно прижать плеер к углу или границе монитора при перетаскивании",
+            self._snap_var, self._apply_behavior, card, fg, dim,
+        )
 
         self._lock_var = tk.BooleanVar(value=bool(cfg.get("locked", False)))
-        tk.Checkbutton(
-            bh_row, text="Закрепить позицию",
-            variable=self._lock_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._apply_behavior,
-        ).pack(side="left")
+        self._toggle_row(
+            adv, "Закрепить плеер на месте",
+            "Защищает от случайного сдвига мышкой",
+            self._lock_var, self._apply_behavior, card, fg, dim,
+        )
 
-    # ---- Вкладка 2: Dota 2 и фишки
+    # ---- Вкладка 2: В игре (Dota 2)
     def _build_dota_tab(self, parent, card, bg2, fg, dim, acc):
         cfg = self.app.cfg
 
-        s1 = self._section(parent, "Призрачный режим и Уворот от курсора (скролл камеры в Доте)", card, fg)
-        self._ghost_var = tk.BooleanVar(value=bool(cfg.get("click_through", False)))
-        tk.Checkbutton(
-            s1, text="Призрачный режим: всегда пропускать клики сквозь плеер (Ctrl = клик)",
-            variable=self._ghost_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0,
-            command=lambda: self.app.set_click_through(self._ghost_var.get()),
-        ).pack(anchor="w")
-
+        s1 = self._section(parent, "Защита от случайных кликов в катке", card, fg, dim=dim)
         self._dodge_var = tk.BooleanVar(value=bool(cfg.get("dodge_enabled", True)))
-        tk.Checkbutton(
-            s1, text="Уворот от курсора: прозрачность 15% + пропуск кликов при наведении мыши",
-            variable=self._dodge_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_dota_tab,
-        ).pack(anchor="w", pady=(2, 0))
+        self._toggle_row(
+            s1, "🖱 Не мешать мышке в игре (Уворот от курсора)",
+            "Когда наводишь мышку на плеер в Dota 2, он становится почти прозрачным и пропускает все клики в игру. Зажми Ctrl, если хочешь нажать кнопку на самом плеере.",
+            self._dodge_var, self._save_dota_tab, card, fg, dim, pad_top=0,
+        )
 
-        dg_row = tk.Frame(s1, bg=card)
-        dg_row.pack(fill="x", pady=(1, 0))
-        tk.Label(dg_row, text="Где работает уворот:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left")
-        self._dodge_mode_var = tk.StringVar(value=cfg.get("dodge_mode", "dota"))
-        for dm_code, dm_lbl in [("dota", "Только в окне Dota 2"), ("always", "Всегда (Ctrl = клик)")]:
-            tk.Radiobutton(
-                dg_row, text=dm_lbl, variable=self._dodge_mode_var, value=dm_code,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._save_dota_tab,
-            ).pack(side="left", padx=(8, 0))
+        s3 = self._section(parent, "Умная громкость во время матча", card, fg, dim=dim)
+        self._gsi_var = tk.BooleanVar(value=bool(cfg.get("gsi_enabled", True)))
+        self._toggle_row(
+            s3, "🔉 Сама делает тише в бою и громче в таверне",
+            "В главном меню, на паузе и пока герой мёртв — музыка играет громче. Когда ты живой на карте — убавляется, чтобы слышать игру.",
+            self._gsi_var, self._save_dota_tab, card, fg, dim, pad_top=0,
+        )
 
-        s_tm = self._section(parent, "Таймеры объектов матча Dota 2 (через GSI)", card, fg)
+        r_chill = tk.Frame(s3, bg=card)
+        r_chill.pack(fill="x", pady=(6, 4))
+        self._chill_scale = self._make_slider(
+            r_chill, 10, 100, int(cfg.get("gsi_chill_vol", 65)),
+            lambda _v: self._save_dota_tab(), card, bg2, acc, suffix="%",
+        )
+        self._chill_scale.pack(side="right")
+        tk.Label(
+            r_chill, text="Громкость в меню и таверне:", bg=card, fg=dim,
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        r_combat = tk.Frame(s3, bg=card)
+        r_combat.pack(fill="x", pady=(0, 4))
+        self._combat_scale = self._make_slider(
+            r_combat, 5, 100, int(cfg.get("gsi_combat_vol", 30)),
+            lambda _v: self._save_dota_tab(), card, bg2, acc, suffix="%",
+        )
+        self._combat_scale.pack(side="right")
+        tk.Label(
+            r_combat, text="Громкость в бою, когда живой:", bg=card, fg=dim,
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        ok_gsi, info_gsi = ensure_dota_gsi_installed()
+        st_txt = (
+            f"✓ Автоматически подключено к Dota 2 ({self.app.gsi_status_label()})"
+            if ok_gsi else f"Папка Dota 2 пока не найдена: {info_gsi}"
+        )
+        gsi_lbl = tk.Label(
+            s3, text=st_txt, bg=card, fg="#10b981" if ok_gsi else dim,
+            font=("Segoe UI", 8), anchor="w", justify="left", wraplength=520,
+        )
+        gsi_lbl.pack(anchor="w", fill="x", pady=(2, 0))
+        self._bind_dynamic_wrap(gsi_lbl, s3, pad=26, min_wrap=200)
+
+        s_tm = self._section(parent, "Напоминалки по таймингам карты", card, fg, dim=dim)
         self._gtimers_var = tk.BooleanVar(value=bool(cfg.get("gsi_timers", True)))
-        tk.Checkbutton(
-            s_tm, text="Напоминать тостом на карточке за 15–20 сек до появления объектов",
-            variable=self._gtimers_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_dota_tab,
-        ).pack(anchor="w")
+        self._toggle_row(
+            s_tm, "⏰ Напоминать о рунах, лотосах и торменторе",
+            "За 15–20 секунд до появления объекта покажет короткую подсказку на карточке плеера.",
+            self._gtimers_var, self._save_dota_tab, card, fg, dim, pad_top=0,
+        )
 
-        tm_row = tk.Frame(s_tm, bg=card)
-        tm_row.pack(fill="x", pady=(2, 0))
+        tm_flow = self._make_flow_frame(s_tm, card, hgap=5, vgap=5, hint_w=540)
+        tm_flow.pack(fill="x", pady=(5, 0))
         self._tm_lotus_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_lotus", True)))
         self._tm_wisdom_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_wisdom", True)))
         self._tm_torm_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_tormentor", True)))
         self._tm_power_var = tk.BooleanVar(value=bool(cfg.get("gsi_timer_power", False)))
-        for var, txt in [
-            (self._tm_lotus_var, "Лотос (3:00)"),
-            (self._tm_wisdom_var, "Мудрость (7:00)"),
-            (self._tm_torm_var, "Торментор (20:00)"),
-            (self._tm_power_var, "Руна реки (2:00)"),
-        ]:
-            tk.Checkbutton(
-                tm_row, text=txt, variable=var, bg=card, fg=fg, selectcolor=bg2,
-                activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-                highlightthickness=0, bd=0, command=self._save_dota_tab,
-            ).pack(side="left", padx=(0, 8))
 
-        s2 = self._section(parent, "Авто-приглушение музыки при разговоре в войс (Push-to-Talk)", card, fg)
+        chip_specs = [
+            (self._tm_lotus_var, "🌸 Лотос 3:00"),
+            (self._tm_wisdom_var, "📘 Мудрость 7:00"),
+            (self._tm_torm_var, "🛡 Торментор 20:00"),
+            (self._tm_power_var, "💧 Руна 2:00"),
+        ]
+        chip_btns = []
+        for var, txt in chip_specs:
+            cb = tk.Label(tm_flow, text=txt, font=("Segoe UI Semibold", 8), padx=9, pady=4, cursor="hand2")
+            chip_btns.append((var, cb))
+
+        def _refresh_chips(acc_now=None):
+            ac = acc_now or self.app.current_accent()
+            for v, b in chip_btns:
+                if not b.winfo_exists():
+                    continue
+                if v.get():
+                    b.configure(bg=ac, fg="#14151e")
+                else:
+                    b.configure(bg=bg2, fg=dim)
+
+        for var, cb in chip_btns:
+            def _toggle_chip(_e=None, v=var):
+                v.set(not bool(v.get()))
+                _refresh_chips()
+                self._save_dota_tab()
+            cb.bind("<Button-1>", _toggle_chip)
+
+        _refresh_chips()
+        tm_flow.relayout()
+        self._chip_Refreshers.append(_refresh_chips)
+
+        s2 = self._section(parent, "Приглушение музыки, когда говоришь в войс", card, fg, dim=dim)
         self._ptt_var = tk.BooleanVar(value=bool(cfg.get("ptt_enabled", False)))
-        tk.Checkbutton(
-            s2, text="Плавно убавлять музыку, пока зажата твоя кнопка войса",
-            variable=self._ptt_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_dota_tab,
-        ).pack(anchor="w")
+        self._toggle_row(
+            s2, "🎙 Убавлять музыку при зажатии кнопки микрофона",
+            "Пока держишь кнопку голосового чата, музыка плавно притихает, чтобы тиммейтов и тебя было лучше слышно.",
+            self._ptt_var, self._save_dota_tab, card, fg, dim, pad_top=0,
+        )
 
         ptt_row = tk.Frame(s2, bg=card)
-        ptt_row.pack(fill="x", pady=(3, 2))
-        tk.Label(ptt_row, text="Кнопка войса (клавиша или Mouse4/5):", bg=card, fg=dim,
-                 font=("Segoe UI", 8)).pack(side="left")
+        ptt_row.pack(fill="x", pady=(5, 6))
         self._ptt_btn = tk.Label(
             ptt_row, text=format_vk_single(cfg.get("ptt_vk", 0x05)),
-            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), width=20, pady=2, cursor="hand2",
+            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), width=20, pady=3, cursor="hand2",
         )
-        self._ptt_btn.pack(side="right")
-        self._ptt_btn.bind("<Button-1>", lambda e: self._start_ptt_rec(acc, bg2, fg))
+        self._ptt_btn.pack(side="right", padx=(8, 0))
+        self._ptt_btn.bind("<Button-1>", lambda e: self._start_ptt_rec(self.app.current_accent(), bg2, fg))
+        tk.Label(
+            ptt_row, text="Кнопка микрофона (нажми справа, чтобы сменить):", bg=card, fg=dim,
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
 
         duck_row = tk.Frame(s2, bg=card)
-        duck_row.pack(fill="x", pady=(1, 0))
-        tk.Label(duck_row, text="Приглушать до:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(side="left")
+        duck_row.pack(fill="x")
+        tk.Label(duck_row, text="Насколько делать тише:", bg=card, fg=dim, font=("Segoe UI", 8)).pack(
+            side="left", anchor="n", pady=(4, 0), padx=(0, 8)
+        )
         self._duck_var = tk.IntVar(value=int(cfg.get("ptt_duck_pct", 25)))
-        for pct, lbl in [(15, "15% (сильно)"), (25, "25% (в 4 раза)"), (45, "45% (слегка)")]:
-            tk.Radiobutton(
-                duck_row, text=lbl, variable=self._duck_var, value=pct,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0, command=self._save_dota_tab,
-            ).pack(side="left", padx=(8, 0))
+        self._pill_selector(
+            duck_row, self._duck_var,
+            [(15, "Сильно (до 15%)"), (25, "Средне (до 25%)"), (45, "Слегка (до 45%)")],
+            self._save_dota_tab, card, bg2, fg, hint_w=380,
+        ).pack(side="left", fill="x", expand=True)
 
-        s3 = self._section(parent, "Связка с Dota 2 (официальный Game State Integration)", card, fg)
-        self._gsi_var = tk.BooleanVar(value=bool(cfg.get("gsi_enabled", True)))
-        tk.Checkbutton(
-            s3, text="Авто-громкость по состоянию матча (меню/таверна громче, в бою тише)",
-            variable=self._gsi_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_dota_tab,
-        ).pack(anchor="w")
-
-        r_chill = tk.Frame(s3, bg=card)
-        r_chill.pack(fill="x", pady=0)
-        tk.Label(r_chill, text="Меню / Пауза / Таверна (смерть):", bg=card, fg=dim,
-                 font=("Segoe UI", 8), width=28, anchor="w").pack(side="left")
-        self._chill_scale = tk.Scale(
-            r_chill, from_=10, to=100, orient="horizontal", bg=card, fg=fg,
-            troughcolor=bg2, highlightthickness=0, bd=0, showvalue=True, length=165,
-            command=lambda v: self._save_dota_tab(),
+        adv_dota = self._collapsible(
+            parent,
+            "Дополнительно (режим пропуска кликов вне игры)",
+            "Дополнительно: пропуск кликов",
+            card, bg2, fg, dim,
         )
-        self._chill_scale.set(int(cfg.get("gsi_chill_vol", 65)))
-        self._chill_scale.pack(side="right")
-
-        r_combat = tk.Frame(s3, bg=card)
-        r_combat.pack(fill="x", pady=1)
-        tk.Label(r_combat, text="Живой в катке (линия / замес):", bg=card, fg=dim,
-                 font=("Segoe UI", 8), width=28, anchor="w").pack(side="left")
-        self._combat_scale = tk.Scale(
-            r_combat, from_=5, to=100, orient="horizontal", bg=card, fg=fg,
-            troughcolor=bg2, highlightthickness=0, bd=0, showvalue=True, length=165,
-            command=lambda v: self._save_dota_tab(),
+        dg_row = tk.Frame(adv_dota, bg=card)
+        dg_row.pack(fill="x", pady=(0, 6))
+        tk.Label(dg_row, text="Где работает уворот от курсора:", bg=card, fg=fg, font=("Segoe UI", 8)).pack(
+            side="left", anchor="n", pady=(4, 0), padx=(0, 8)
         )
-        self._combat_scale.set(int(cfg.get("gsi_combat_vol", 30)))
-        self._combat_scale.pack(side="right")
+        self._dodge_mode_var = tk.StringVar(value=cfg.get("dodge_mode", "dota"))
+        self._pill_selector(
+            dg_row, self._dodge_mode_var,
+            [("dota", "Только в Dota 2"), ("always", "Везде (Ctrl = клик)")],
+            self._save_dota_tab, card, bg2, fg, hint_w=340,
+        ).pack(side="left", fill="x", expand=True)
 
-        ok_gsi, info_gsi = ensure_dota_gsi_installed()
-        st_txt = (
-            f"✓ Конфиг установлен в Dota 2 ({self.app.gsi_status_label()})"
-            if ok_gsi else f"Дота не найдена автоматически: {info_gsi}"
+        self._ghost_var = tk.BooleanVar(value=bool(cfg.get("click_through", False)))
+        self._toggle_row(
+            adv_dota, "👻 Вечный призрачный режим",
+            "Всегда пропускать клики сквозь плеер без наведения мыши (нажать на плеер можно только с зажатым Ctrl).",
+            self._ghost_var, lambda: self.app.set_click_through(self._ghost_var.get()),
+            card, fg, dim,
         )
-        tk.Label(s3, text=st_txt, bg=card, fg="#10b981" if ok_gsi else dim,
-                 font=("Segoe UI", 8)).pack(anchor="w", pady=(3, 0))
 
     def _start_ptt_rec(self, acc, bg2, fg):
         self._cancel_recording()
@@ -2229,11 +2911,13 @@ class SettingsDialog:
             self.app.cfg["custom_wallpaper"] = path
             self._bg_var.set("Обои")
             self._apply_look()
+            self._refresh_accent_ui()
 
     def _reset_wallpaper(self):
         self.app.cfg["custom_wallpaper"] = ""
         self._bg_var.set("Обои")
         self._apply_look()
+        self._refresh_accent_ui()
 
     def _enable_chameleon(self, card_bg):
         self.app.cfg["chameleon"] = True
@@ -2242,6 +2926,7 @@ class SettingsDialog:
         self.app.recompute_chameleon()
         self._cham_btn.configure(bg=self.app.current_accent(), fg="#14151e")
         self._apply_look()
+        self._refresh_accent_ui()
 
     def _pick_accent(self, hex_c, card_bg):
         self.app.cfg["chameleon"] = False
@@ -2251,6 +2936,7 @@ class SettingsDialog:
         if hasattr(self, "_cham_btn"):
             self._cham_btn.configure(bg="#222433", fg="#f2f3f7")
         self._apply_look()
+        self._refresh_accent_ui()
 
     def _on_alpha_slide(self, val):
         self.app.set_alpha(val / 100.0)
@@ -2270,35 +2956,57 @@ class SettingsDialog:
             self.app.cfg["snap_edges"] = bool(self._snap_var.get())
         save_config(self.app.cfg)
 
-    # ---- Вкладка 3: Горячие клавиши
-    def _build_keys_tab(self, parent, card, bg2, fg, dim, acc):
-        s = self._section(parent, "Глобальные бинды (кликни по кнопке и нажми сочетание)", card, fg)
-        tk.Label(s, text="Esc — отмена записи  •  Backspace / Delete — убрать бинд",
-                 bg=card, fg=dim, font=("Segoe UI", 8)).pack(anchor="w", pady=(0, 5))
+    # ---- Вкладка 3: Клавиши
+    def _add_hotkey_row(self, parent, action, label, hks, card, bg2, fg, dim):
+        row = tk.Frame(parent, bg=card)
+        row.pack(fill="x", pady=2)
 
+        clr = tk.Label(row, text="✕", bg=bg2, fg=dim, font=("Segoe UI", 8), padx=7, pady=3, cursor="hand2")
+        clr.pack(side="right", padx=(4, 0))
+        clr.bind("<Button-1>", lambda e, a=action: self._clear_bind(a, bg2, fg))
+
+        btn = tk.Label(
+            row, text=format_hotkey(hks.get(action)), bg=bg2, fg=fg,
+            font=("Segoe UI Semibold", 8), width=20, pady=3, cursor="hand2",
+        )
+        btn.pack(side="right", padx=(8, 0))
+        btn.bind("<Button-1>", lambda e, a=action: self._start_recording(a, self.app.current_accent(), bg2, fg))
+        self._rec_buttons[action] = btn
+
+        tk.Label(row, text=label, bg=card, fg=fg, font=("Segoe UI", 8), anchor="w").pack(
+            side="left", fill="x", expand=True
+        )
+
+    def _build_keys_tab(self, parent, card, bg2, fg, dim, acc):
+        s_main = self._section(
+            parent, "⭐ Основные клавиши (работают прямо в игре)", card, fg,
+            subtitle="Кликни по кнопке справа и нажми нужное сочетание клавиш. Esc — отмена, крестик ✕ — отключить.",
+            dim=dim,
+        )
         self._rec_buttons.clear()
         hks = self.app.cfg.get("hotkeys", DEFAULT_HOTKEYS)
+        lbl_map = dict(HOTKEY_LABELS)
+
+        for action in self.MAIN_HOTKEY_KEYS:
+            if action in lbl_map:
+                self._add_hotkey_row(s_main, action, lbl_map[action], hks, card, bg2, fg, dim)
+
+        adv_keys = self._collapsible(
+            parent,
+            "Дополнительные клавиши (перемотка, лайк, караоке, история…)",
+            "Дополнительные клавиши",
+            card, bg2, fg, dim,
+        )
         for action, label in HOTKEY_LABELS:
-            row = tk.Frame(s, bg=card)
-            row.pack(fill="x", pady=1)
-            tk.Label(row, text=label, bg=card, fg=fg, font=("Segoe UI", 8), anchor="w").pack(side="left")
-
-            clr = tk.Label(row, text="✕", bg=bg2, fg=dim, font=("Segoe UI", 8), padx=6, pady=1, cursor="hand2")
-            clr.pack(side="right", padx=(4, 0))
-            clr.bind("<Button-1>", lambda e, a=action: self._clear_bind(a, bg2, fg))
-
-            btn = tk.Label(
-                row, text=format_hotkey(hks.get(action)), bg=bg2, fg=fg,
-                font=("Segoe UI Semibold", 8), width=19, pady=1, cursor="hand2",
-            )
-            btn.pack(side="right")
-            btn.bind("<Button-1>", lambda e, a=action: self._start_recording(a, acc, bg2, fg))
-            self._rec_buttons[action] = btn
+            if action not in self.MAIN_HOTKEY_KEYS:
+                self._add_hotkey_row(adv_keys, action, label, hks, card, bg2, fg, dim)
 
         rst_row = tk.Frame(parent, bg=parent.cget("bg"))
         rst_row.pack(fill="x", pady=(4, 0))
-        rst = tk.Label(rst_row, text="Сбросить все бинды по умолчанию", bg=bg2, fg=fg,
-                       font=("Segoe UI", 8), padx=10, pady=5, cursor="hand2")
+        rst = tk.Label(
+            rst_row, text="↺ Вернуть стандартные клавиши", bg=bg2, fg=fg,
+            font=("Segoe UI Semibold", 8), padx=11, pady=5, cursor="hand2",
+        )
         rst.pack(side="left")
         rst.bind("<Button-1>", lambda e: self._reset_binds(bg2, fg))
 
@@ -2383,140 +3091,242 @@ class SettingsDialog:
         self._rec_buttons[act].configure(text=format_hotkey(spec), bg="#222433", fg="#f2f3f7")
         self.app.hotkeys.update(self.app.cfg["hotkeys"])
 
-    # ---- Вкладка 4: Источники, F_ckCensor, автозапуск и ПК
+    # ---- Вкладка 4: Запуск и музыка
     def _build_sys_tab(self, parent, card, bg2, fg, dim, acc):
         cfg = self.app.cfg
 
-        s0 = self._section(parent, "Источник треков и регулировки громкости", card, fg)
+        s0 = self._section(
+            parent, "🎵 Откуда брать музыку", card, fg,
+            subtitle="Оставь «Авто», чтобы плеер сам подхватывал Яндекс Музыку, Spotify, ВК, YouTube Music и SoundCloud. Обычные видео на Ютубе и голосовые в Телеграме он не трогает.",
+            dim=dim,
+        )
         self._src_var = tk.StringVar(value=cfg.get("music_source", "auto"))
-        for code, lbl in SOURCE_MODES:
-            tk.Radiobutton(
-                s0, text=lbl, variable=self._src_var, value=code,
-                bg=card, fg=fg, selectcolor=bg2, activebackground=card, activeforeground=fg,
-                font=("Segoe UI", 8), highlightthickness=0, bd=0,
-                command=lambda: self.app.set_music_source(self._src_var.get()),
-            ).pack(anchor="w", pady=1)
+        src_pills = self._pill_selector(
+            s0, self._src_var,
+            [
+                ("auto", "Авто (всё сразу)"),
+                ("yandex", "Только ЯМ"),
+                ("spotify", "Только Spotify"),
+                ("web", "Только браузер"),
+            ],
+            lambda: self.app.set_music_source(self._src_var.get()),
+            card, bg2, fg,
+        )
+        src_pills.pack(fill="x", pady=(0, 7))
 
         vk_btn = tk.Label(
             s0,
-            text="🎵 ВК в браузере: включить HD-обложки, перемотку и фоновые вкладки",
-            bg=bg2, fg="#38bdf8", font=("Segoe UI Semibold", 8), padx=9, pady=4, cursor="hand2",
+            text="🌐 Слушаешь ВК в браузере? Включить обложки и перемотку в 1 клик",
+            bg=bg2, fg="#38bdf8", font=("Segoe UI Semibold", 8),
+            padx=10, pady=5, anchor="w", justify="left", cursor="hand2",
         )
-        vk_btn.pack(anchor="w", pady=(5, 1))
+        vk_btn.pack(anchor="w", fill="x")
+        self._bind_dynamic_wrap(vk_btn, s0, pad=46, min_wrap=200)
         vk_btn.bind("<Button-1>", lambda e: self._install_vk_addon())
 
-        s1 = self._section(parent, "Установка, обновления и автозапуск Windows", card, fg)
+        s1 = self._section(parent, "🚀 Автозапуск и установка на ПК", card, fg, dim=dim)
         self._auto_var = tk.BooleanVar(value=autostart_enabled())
-        tk.Checkbutton(
-            s1, text=f"Запускать {APP_TITLE} вместе с Windows",
-            variable=self._auto_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 9),
-            highlightthickness=0, bd=0,
-            command=lambda: set_autostart(self._auto_var.get()),
-        ).pack(anchor="w")
+        self._toggle_row(
+            s1, f"Запускать {APP_TITLE} вместе с Windows",
+            "Плеер сам тихо включится при старте компьютера",
+            self._auto_var, lambda: set_autostart(self._auto_var.get()),
+            card, fg, dim, pad_top=0,
+        )
 
         self._autoupd_var = tk.BooleanVar(value=bool(cfg.get("auto_check_updates", True)))
-        tk.Checkbutton(
-            s1, text="Проверять новые версии на GitHub при запуске",
-            variable=self._autoupd_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_sys,
-        ).pack(anchor="w")
+        self._toggle_row(
+            s1, "Проверять новые версии при запуске",
+            "Если выйдет обновление, сверху в настройках загорится зелёная кнопка",
+            self._autoupd_var, self._save_sys, card, fg, dim,
+        )
 
         installed = is_installed_location()
         status_txt = (
-            "✓ Установлено в постоянную папку программ"
+            "✓ Плеер уже установлен на этот ПК и подключён к Dota 2"
             if installed
-            else "Запущено как портативный файл (можно установить в 1 клик)"
+            else "Сейчас запущен как скачанный файл — можно установить на ПК в 1 клик:"
         )
-        self._inst_lbl = tk.Label(s1, text=status_txt, bg=card,
-                                  fg="#10b981" if installed else dim, font=("Segoe UI", 8))
-        self._inst_lbl.pack(anchor="w", pady=(2, 4))
+        self._inst_lbl = tk.Label(
+            s1, text=status_txt, bg=card,
+            fg="#10b981" if installed else dim, font=("Segoe UI", 8),
+            anchor="w", justify="left",
+        )
+        self._inst_lbl.pack(anchor="w", fill="x", pady=(4, 4))
+        self._bind_dynamic_wrap(self._inst_lbl, s1, pad=26, min_wrap=200)
 
         inst_btn = tk.Label(
             s1,
-            text="Установить в систему (папка программ + ярлыки + автозапуск + конфиг Dota 2)",
-            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), padx=10, pady=5, cursor="hand2",
+            text="📦 Установить на ПК в 1 клик (папка + ярлык на рабочем столе + Dota 2)",
+            bg=bg2, fg=fg, font=("Segoe UI Semibold", 8),
+            padx=10, pady=5, anchor="w", justify="left", cursor="hand2",
         )
-        inst_btn.pack(anchor="w")
+        inst_btn.pack(anchor="w", fill="x")
+        self._bind_dynamic_wrap(inst_btn, s1, pad=46, min_wrap=200)
         inst_btn.bind("<Button-1>", lambda e: self._do_install())
 
-        s2 = self._section(parent, "Яндекс Музыка и F_ckCensor (обход цензуры треков)", card, fg)
+        s2 = self._section(
+            parent, "💛 Яндекс Музыка и обход блокировок (F_ckCensor)", card, fg,
+            subtitle="Если пользуешься приложением Яндекс Музыки, плеер может запускать его за тебя вместе с разблокировщиком недоступных треков.",
+            dim=dim,
+        )
         self._lym_var = tk.BooleanVar(value=bool(cfg.get("launch_yandex", True)))
-        tk.Checkbutton(
-            s2, text="Автоматически запускать Яндекс Музыку",
-            variable=self._lym_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_sys,
-        ).pack(anchor="w")
-
-        ym_detected = resolve_yandex_path(cfg) or "Не найдена (укажи вручную)"
-        ym_row = tk.Frame(s2, bg=card)
-        ym_row.pack(fill="x", pady=(1, 5))
-        self._ym_lbl = tk.Label(ym_row, text=f"Путь ЯМ: {self._short_path(ym_detected, 42)}",
-                                bg=card, fg=dim, font=("Segoe UI", 8))
-        self._ym_lbl.pack(side="left")
-        ym_btn = tk.Label(ym_row, text="Выбрать…", bg=bg2, fg=fg,
-                          font=("Segoe UI", 8), padx=8, pady=1, cursor="hand2")
-        ym_btn.pack(side="right")
-        ym_btn.bind("<Button-1>", lambda e: self._pick_exe("yandex_path", self._ym_lbl, "Путь ЯМ"))
+        self._toggle_row(
+            s2, "Открывать Яндекс Музыку вместе с плеером",
+            "Если приложение Яндекс Музыки установлено на компьютере",
+            self._lym_var, self._save_sys, card, fg, dim, pad_top=0,
+        )
 
         self._lfck_var = tk.BooleanVar(value=bool(cfg.get("launch_fckcensor", True)))
-        tk.Checkbutton(
-            s2, text="Запускать F_ckCensor перед Яндекс Музыкой (если установлен)",
-            variable=self._lfck_var, bg=card, fg=fg, selectcolor=bg2,
-            activebackground=card, activeforeground=fg, font=("Segoe UI", 8),
-            highlightthickness=0, bd=0, command=self._save_sys,
-        ).pack(anchor="w")
-
-        fck_detected = resolve_fckcensor_path(cfg) or "Не установлен"
-        self._fck_lbl = tk.Label(s2, text=f"F_ckCensor: {self._short_path(fck_detected, 48)}",
-                                 bg=card, fg="#10b981" if os.path.isfile(fck_detected) else dim,
-                                 font=("Segoe UI", 8))
-        self._fck_lbl.pack(anchor="w", pady=(1, 4))
-
-        fck_links = tk.Frame(s2, bg=card)
-        fck_links.pack(fill="x", pady=(0, 4))
-        gh_btn = tk.Label(
-            fck_links, text="🌐 Ссылка на F_ckCensor (GitHub)",
-            bg=bg2, fg="#38bdf8", font=("Segoe UI Semibold", 8), padx=9, pady=3, cursor="hand2",
+        self._toggle_row(
+            s2, "Запускать F_ckCensor перед Яндекс Музыкой",
+            "Разблокирует серые зарубежные треки в приложении Яндекс Музыки",
+            self._lfck_var, self._save_sys, card, fg, dim,
         )
-        gh_btn.pack(side="left", padx=(0, 6))
-        gh_btn.bind("<Button-1>", lambda e: open_fckcensor_download_page())
 
+        fck_detected = resolve_fckcensor_path(cfg) or ""
+        fck_ok = bool(fck_detected and os.path.isfile(fck_detected))
+        fck_status_txt = (
+            f"✓ F_ckCensor найден: {self._short_path(fck_detected, 46)}"
+            if fck_ok else "F_ckCensor пока не установлен (можно поставить кнопкой ниже)"
+        )
+        self._fck_lbl = tk.Label(
+            s2, text=fck_status_txt,
+            bg=card, fg="#10b981" if fck_ok else dim, font=("Segoe UI", 8),
+            anchor="w", justify="left",
+        )
+        self._fck_lbl.pack(anchor="w", fill="x", pady=(4, 5))
+        self._bind_dynamic_wrap(self._fck_lbl, s2, pad=26, min_wrap=200)
+
+        self._fck_links_flow = self._make_flow_frame(s2, card, hgap=6, vgap=5, hint_w=540)
+        self._fck_links_flow.pack(fill="x")
         self._dl_fck_btn = tk.Label(
-            fck_links, text="⬇ Скачать и поставить в 1 клик",
-            bg=acc, fg="#14151e", font=("Segoe UI Semibold", 8), padx=9, pady=3, cursor="hand2",
+            self._fck_links_flow, text="⬇ Скачать и поставить F_ckCensor в 1 клик",
+            bg=acc, fg="#14151e", font=("Segoe UI Semibold", 8), padx=10, pady=5, cursor="hand2",
         )
-        self._dl_fck_btn.pack(side="left")
         self._dl_fck_btn.bind("<Button-1>", lambda e: self._auto_download_fck())
 
-        fck_row = tk.Frame(s2, bg=card)
-        fck_row.pack(fill="x")
-        fck_btn = tk.Label(fck_row, text="Указать F_ckCensor.exe…", bg=bg2, fg=fg,
-                           font=("Segoe UI", 8), padx=8, pady=2, cursor="hand2")
-        fck_btn.pack(side="left")
-        fck_btn.bind("<Button-1>", lambda e: self._pick_exe("fckcensor_path", self._fck_lbl, "F_ckCensor"))
-
-        tk.Label(fck_row, text="Пауза перед ЯМ (сек):", bg=card, fg=dim,
-                 font=("Segoe UI", 8)).pack(side="left", padx=(14, 4))
-        self._delay_spin = tk.Spinbox(
-            fck_row, from_=1, to=15, width=3, bg=bg2, fg=fg, buttonbackground=bg2,
-            bd=0, highlightthickness=0, font=("Segoe UI", 9), command=self._save_sys,
+        gh_btn = tk.Label(
+            self._fck_links_flow, text="🌐 Открыть на GitHub",
+            bg=bg2, fg="#38bdf8", font=("Segoe UI Semibold", 8), padx=10, pady=5, cursor="hand2",
         )
-        self._delay_spin.delete(0, "end")
-        self._delay_spin.insert(0, str(int(cfg.get("fckcensor_delay", 4))))
-        self._delay_spin.pack(side="left")
+        gh_btn.bind("<Button-1>", lambda e: open_fckcensor_download_page())
+        self._fck_links_flow.relayout()
+
+        adv_sys = self._collapsible(
+            parent,
+            "Пути к программам вручную (если стоят в нестандартной папке)",
+            "Пути к программам и пауза запуска",
+            card, bg2, fg, dim,
+        )
+        ym_detected = resolve_yandex_path(cfg) or "Не найдена автоматически"
+        ym_row = tk.Frame(adv_sys, bg=card)
+        ym_row.pack(fill="x", pady=(0, 6))
+        ym_btn = tk.Label(ym_row, text="Выбрать .exe…", bg=bg2, fg=fg,
+                          font=("Segoe UI", 8), padx=9, pady=3, cursor="hand2")
+        ym_btn.pack(side="right", padx=(8, 0))
+        ym_btn.bind("<Button-1>", lambda e: self._pick_exe("yandex_path", self._ym_lbl, "Путь ЯМ"))
+        self._ym_lbl = tk.Label(
+            ym_row, text=f"Путь ЯМ: {self._short_path(ym_detected, 44)}",
+            bg=card, fg=dim, font=("Segoe UI", 8), anchor="w",
+        )
+        self._ym_lbl.pack(side="left", fill="x", expand=True)
+
+        fck_p_row = tk.Frame(adv_sys, bg=card)
+        fck_p_row.pack(fill="x", pady=(0, 6))
+        fck_btn = tk.Label(fck_p_row, text="Выбрать .exe…", bg=bg2, fg=fg,
+                           font=("Segoe UI", 8), padx=9, pady=3, cursor="hand2")
+        fck_btn.pack(side="right", padx=(8, 0))
+        fck_btn.bind("<Button-1>", lambda e: self._pick_exe("fckcensor_path", self._fck_path_adv_lbl, "Путь F_ckCensor"))
+        self._fck_path_adv_lbl = tk.Label(
+            fck_p_row, text=f"Путь F_ckCensor: {self._short_path(fck_detected or 'Не указан', 40)}",
+            bg=card, fg=dim, font=("Segoe UI", 8), anchor="w",
+        )
+        self._fck_path_adv_lbl.pack(side="left", fill="x", expand=True)
+
+        delay_row = tk.Frame(adv_sys, bg=card)
+        delay_row.pack(fill="x")
+        self._delay_var = tk.IntVar(value=max(1, min(15, int(cfg.get("fckcensor_delay", 4)))))
+        d_ctrls = tk.Frame(delay_row, bg=card)
+        d_ctrls.pack(side="right", padx=(8, 0))
+
+        self._delay_val_lbl = tk.Label(
+            d_ctrls, text=f"{self._delay_var.get()} сек",
+            bg=card, fg=acc, font=("Segoe UI Semibold", 8), width=6,
+        )
+
+        def _shift_delay(delta):
+            nv = max(1, min(15, self._delay_var.get() + delta))
+            self._delay_var.set(nv)
+            if self._delay_val_lbl.winfo_exists():
+                self._delay_val_lbl.configure(text=f"{nv} сек")
+            self._save_sys()
+
+        d_minus = tk.Label(d_ctrls, text="−", bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), padx=9, pady=2, cursor="hand2")
+        d_minus.pack(side="left")
+        d_minus.bind("<Button-1>", lambda e: _shift_delay(-1))
+
+        self._delay_val_lbl.pack(side="left", padx=3)
+
+        d_plus = tk.Label(d_ctrls, text="+", bg=bg2, fg=fg, font=("Segoe UI Semibold", 8), padx=9, pady=2, cursor="hand2")
+        d_plus.pack(side="left")
+        d_plus.bind("<Button-1>", lambda e: _shift_delay(1))
+
+        tk.Label(
+            delay_row, text="Пауза между F_ckCensor и запуском Яндекс Музыки:",
+            bg=card, fg=dim, font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+    def _reset_all_settings(self):
+        if not messagebox.askyesno(
+            f"{APP_TITLE} — Сброс настроек",
+            "Вернуть все настройки плеера, оформление и горячие клавиши к стандартным?\n\n"
+            "(Позиция окна на экране и история треков сохранятся.)",
+            parent=self.win,
+        ):
+            return
+        keep_x = self.app.cfg.get("x", 24)
+        keep_y = self.app.cfg.get("y", 24)
+        keep_hist = list(self.app.cfg.get("recent_tracks", []))
+        fresh = json.loads(json.dumps(DEFAULTS))
+        fresh["x"] = keep_x
+        fresh["y"] = keep_y
+        fresh["recent_tracks"] = keep_hist
+        fresh["onboarding_dismissed"] = False
+        self.app.cfg.clear()
+        self.app.cfg.update(fresh)
+        save_config(self.app.cfg)
+
+        self.app.hotkeys.update(self.app.cfg["hotkeys"])
+        self.app.set_music_source(self.app.cfg["music_source"])
+        self.app.set_alpha(self.app.cfg["alpha"])
+        if self.app.cfg.get("click_through"):
+            self.app.set_click_through(False)
+        else:
+            self.app._sync_ghost_style(force=True)
+        self.app.recompute_chameleon()
+        self.app.apply_gsi_now()
+        self.app.rebuild_ui()
+
+        cur_tab = self._active_tab
+        self._close()
+        self.open()
+        if self.win and self.win.winfo_exists():
+            self._switch_tab(cur_tab)
 
     def _auto_download_fck(self):
         if self._downloading_fck:
             return
         self._downloading_fck = True
-        self._dl_fck_btn.configure(text="Загрузка…")
+        self._dl_fck_btn.configure(text="⏳ Скачиваю…")
+        if hasattr(self, "_fck_links_flow"):
+            self._fck_links_flow.relayout()
 
         def update_ui(msg):
             if self.win and self.win.winfo_exists():
-                self.win.after(0, lambda: self._dl_fck_btn.configure(text=msg))
+                self.win.after(0, lambda: (
+                    self._dl_fck_btn.configure(text=msg),
+                    self._fck_links_flow.relayout() if hasattr(self, "_fck_links_flow") else None,
+                ))
 
         def worker():
             ok, info = download_and_install_fckcensor(progress_cb=update_ui)
@@ -2528,11 +3338,13 @@ class SettingsDialog:
                 save_config(self.app.cfg)
                 self.win.after(0, lambda: (
                     self._dl_fck_btn.configure(text="✓ Установлен и запущен!"),
-                    self._fck_lbl.configure(text=f"F_ckCensor: {self._short_path(info, 48)}", fg="#10b981"),
+                    self._fck_lbl.configure(text=f"✓ F_ckCensor найден: {self._short_path(info, 46)}", fg="#10b981"),
+                    self._fck_links_flow.relayout() if hasattr(self, "_fck_links_flow") else None,
                 ))
             else:
                 self.win.after(0, lambda: (
                     self._dl_fck_btn.configure(text="Открыт GitHub в браузере"),
+                    self._fck_links_flow.relayout() if hasattr(self, "_fck_links_flow") else None,
                     open_fckcensor_download_page(),
                 ))
 
@@ -2550,7 +3362,9 @@ class SettingsDialog:
         if path:
             self.app.cfg[key] = path
             save_config(self.app.cfg)
-            lbl.configure(text=f"{prefix}: {self._short_path(path, 46)}")
+            lbl.configure(text=f"{prefix}: {self._short_path(path, 46)}", fg="#10b981")
+            if key == "fckcensor_path" and hasattr(self, "_fck_lbl") and self._fck_lbl.winfo_exists():
+                self._fck_lbl.configure(text=f"✓ F_ckCensor найден: {self._short_path(path, 46)}", fg="#10b981")
 
     def refresh_update_badge(self, custom_text=None, custom_bg=None, custom_fg=None):
         if not (self.win and self.win.winfo_exists() and hasattr(self, "_upd_btn")):
@@ -2570,7 +3384,7 @@ class SettingsDialog:
                 fg="#0b0c10",
             )
         else:
-            self._upd_btn.configure(text="🔄 Проверить обновы", bg="#222433", fg="#f2f3f7")
+            self._upd_btn.configure(text="🔄 Обновления", bg="#222433", fg="#f2f3f7")
 
     def _on_upd_btn_click(self):
         if self.app._updating_now or self.app._checking_update:
@@ -2579,7 +3393,7 @@ class SettingsDialog:
         if upd and upd.get("has_update"):
             self.app.start_one_click_update(upd)
         else:
-            self.refresh_update_badge("⏳ Проверка GitHub…", "#222433", "#38bdf8")
+            self.refresh_update_badge("⏳ Проверка…", "#222433", "#38bdf8")
             self.app.check_updates_async(manual=True)
 
     def _save_sys(self):
@@ -2587,10 +3401,11 @@ class SettingsDialog:
         self.app.cfg["launch_fckcensor"] = bool(self._lfck_var.get())
         if hasattr(self, "_autoupd_var"):
             self.app.cfg["auto_check_updates"] = bool(self._autoupd_var.get())
-        try:
-            self.app.cfg["fckcensor_delay"] = max(1, int(self._delay_spin.get()))
-        except ValueError:
-            pass
+        if hasattr(self, "_delay_var"):
+            try:
+                self.app.cfg["fckcensor_delay"] = max(1, min(15, int(self._delay_var.get())))
+            except (ValueError, tk.TclError):
+                pass
         save_config(self.app.cfg)
 
     def _install_vk_addon(self):
@@ -2682,7 +3497,20 @@ class Overlay:
         self._eq_heights = [2.0, 2.0, 2.0, 2.0]
         self._cur_lyrics = []
         self._lyrics_track_key = None
+        self._lyrics_fetched_dur = 0.0
         self._last_lyric_shown = None
+        self._karaoke_visible = False
+        self._lyric_line_id = None
+        self._lyric_cam_x = 0.0
+        self._lyric_layout_cache = None
+        self._lyric_masks_w = 0
+        self._lyric_mask_r = None
+        self._lyric_mask_lr = None
+        self._lyric_last_ts = time.perf_counter()
+        self._pos_anchor_sec = 0.0
+        self._pos_anchor_ts = time.perf_counter()
+        self._beat_baseline = 0.0
+        self._beat_pulse = 0.0
         self.history_win = None
         raw_hist = self.cfg.get("recent_tracks", [])
         self.track_history = list(raw_hist[:15]) if isinstance(raw_hist, list) else []
@@ -2758,6 +3586,7 @@ class Overlay:
         self.root.after(10, lambda: self._deferred_init(autostart))
         self.root.after(25, self._poll)
         self.root.after(16, self._tick_marquee_60fps)
+        self.root.after(16, self._tick_karaoke_60fps)
         self.root.after(45, self._tick_ptt_and_ghost)
         self.root.after(500, self._tick_clock)
         self.root.after(2000, self._keep_on_top)
@@ -2830,6 +3659,9 @@ class Overlay:
     def set_click_through(self, enabled):
         self.cfg["click_through"] = bool(enabled)
         save_config(self.cfg)
+        dlg = getattr(self, "settings_dlg", None)
+        if dlg and dlg.win and dlg.win.winfo_exists() and hasattr(dlg, "_ghost_var"):
+            dlg._ghost_var.set(bool(enabled))
         self._sync_ghost_style(force=True)
         msg = "Призрак ВКЛ (Ctrl = клик)" if enabled else "Призрак ВЫКЛ"
         self._show_toast(msg)
@@ -2869,6 +3701,13 @@ class Overlay:
             self._refresh_subtitle_line()
         if notify:
             self._show_toast("Караоке-текст ВКЛ" if enabled else "Караоке-текст ВЫКЛ")
+
+    def set_lyric_offset_ms(self, offset_ms):
+        self.cfg["lyric_offset_ms"] = max(-1500, min(1500, int(offset_ms)))
+        save_config(self.cfg)
+        self._last_lyric_shown = None
+        if not self._toast_active and not self._prog_hover:
+            self._refresh_subtitle_line()
 
     def set_history_enabled(self, enabled, notify=True):
         self.cfg["history_enabled"] = bool(enabled)
@@ -2939,6 +3778,24 @@ class Overlay:
             if os.path.isfile(fp):
                 try:
                     return ImageFont.truetype(fp, 12)
+                except Exception:
+                    pass
+        return ImageFont.load_default()
+
+    def _pil_lyric_font(self):
+        if self.cfg.get("font_mode", "minecraft") == "minecraft":
+            p = resource_path(os.path.join("fonts", "Monocraft.ttf"))
+            if os.path.isfile(p):
+                try:
+                    return ImageFont.truetype(p, 9)
+                except Exception:
+                    pass
+        win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+        for fn in ("seguisb.ttf", "segoeui.ttf", "arial.ttf"):
+            fp = os.path.join(win_fonts, fn)
+            if os.path.isfile(fp):
+                try:
+                    return ImageFont.truetype(fp, 11)
                 except Exception:
                     pass
         return ImageFont.load_default()
@@ -3177,6 +4034,9 @@ class Overlay:
         self._last_clock_str = None
         self._clock_font = self._player_font(7, bold=False)
         self.id_eq_bars = []
+        self.id_lyric_img = None
+        self._karaoke_visible = False
+        self._lyric_layout_cache = None
         self._eq_base_y = 21
         self._eq_max_h = 10
         self._eq_xs = []
@@ -3206,6 +4066,7 @@ class Overlay:
                 68, 26, self._fit_text(idle_sub, self._artist_font, self._artist_max_px),
                 self._artist_font, dim, anchor="nw"
             )
+            self.id_lyric_img = c.create_image(68, 24, anchor="nw", tags=("drag",), state="hidden")
             if show_eq:
                 self._add_eq_items(x_left=211, y_bottom=21, max_h=10)
             if show_clk:
@@ -3242,6 +4103,7 @@ class Overlay:
             self.id_artist, self.id_artist_sh = self._create_shadow_text(
                 46, 23, "Ожидание…", self._artist_font, dim, anchor="nw"
             )
+            self.id_lyric_img = c.create_image(46, 21, anchor="nw", tags=("drag",), state="hidden")
             yc = 16 if show_clk else 21
             skip_sz = 17 if show_clk else 18
             play_sz = 20 if show_clk else 22
@@ -3274,6 +4136,7 @@ class Overlay:
             self.id_artist, self.id_artist_sh = self._create_shadow_text(
                 49, 24, "Ожидание…", self._artist_font, dim, anchor="nw"
             )
+            self.id_lyric_img = c.create_image(49, 22, anchor="nw", tags=("drag",), state="hidden")
             if show_clk:
                 self._add_clock_items(clk_x, 30, 9)
             self.id_vol_txt, self.id_vol_sh = self._create_shadow_text(
@@ -3503,15 +4366,17 @@ class Overlay:
             self.canvas.itemconfigure(bid, fill=col)
 
     def _step_eq_bars(self, now, dt):
+        want_karaoke_beat = bool(self.cfg.get("show_lyrics", True) and self._cur_lyrics)
         want_meter = bool(
-            self.shown and self.playing and not self.muted and self.cfg.get("show_eq", True)
+            self.shown and self.playing and not self.muted
+            and (self.cfg.get("show_eq", True) or want_karaoke_beat)
         )
         if self.volume is not None:
             self.volume.set_meter_active(want_meter)
+        raw_pk = self.volume.get_live_peak() if (want_meter and self.volume is not None) else 0.0
+        self._update_beat_pulse(raw_pk, dt)
         if not self.id_eq_bars or not self.canvas:
             return False
-
-        raw_pk = self.volume.get_live_peak() if (want_meter and self.volume is not None) else 0.0
         # Если плеер играет, но WASAPI-пик ещё не прогрелся, даём лёгкое дыхание, иначе — реальный бит!
         energy = min(1.0, (raw_pk * 2.35) ** 0.68) if raw_pk > 0.004 else (0.18 if want_meter else 0.0)
         yb = self._eq_base_y
@@ -3542,6 +4407,7 @@ class Overlay:
     def _preview_seek_time(self, ratio):
         if self.duration <= 0:
             return
+        self._set_karaoke_layer_visible(False)
         sec = ratio * self.duration
         txt = f"⏱ {fmt_mmss(sec)} / {fmt_mmss(self.duration)}"
         self._set_canvas_text(self.id_artist, self.id_artist_sh, txt, self.current_accent())
@@ -3615,6 +4481,7 @@ class Overlay:
             ratio = self._x_to_ratio(e.x)
             self.progress = ratio
             self.pos_sec = ratio * self.duration
+            self._sync_pos_anchor(self.pos_sec, snap=True)
             self._draw_progress_bar()
             self._preview_seek_time(ratio)
             self._seek_lock_until = time.monotonic() + 1.0
@@ -3630,6 +4497,7 @@ class Overlay:
             ratio = self._x_to_ratio(e.x)
             self.progress = ratio
             self.pos_sec = ratio * self.duration
+            self._sync_pos_anchor(self.pos_sec, snap=True)
             self._draw_progress_bar()
             self._preview_seek_time(ratio)
             now = time.monotonic()
@@ -3800,44 +4668,55 @@ class Overlay:
         m = tk.Menu(self.root, tearoff=0, bg=bg, fg=fg, activebackground=bg2,
                     activeforeground=acc, bd=0, font=("Segoe UI", 9))
         m.add_command(label="⚙  Настройки…", command=self.settings_dlg.open)
-        m.add_command(label="🕘 История треков…", command=self.toggle_history_popup)
+        m.add_command(label="🕘 История последних треков…", command=self.toggle_history_popup)
         m.add_command(label="♥  Лайк треку", command=lambda: self._action("like"))
-        m.add_command(label="📋 Скопировать название трека", command=lambda: self._action("copy_track"))
+        m.add_command(label="📋 Скопировать название", command=lambda: self._action("copy_track"))
         m.add_separator()
-        ghost_lbl = "✓ Призрачный режим (клики сквозь)" if self.cfg.get("click_through") else "Призрачный режим (клики сквозь)"
-        m.add_command(label=ghost_lbl, command=lambda: self.set_click_through(not self.cfg.get("click_through")))
-        dodge_lbl = "✓ Уворот от курсора (в Доте)" if self.cfg.get("dodge_enabled", True) else "Уворот от курсора (в Доте)"
+
+        dodge_lbl = "✓ Не мешать мышке в Доте" if self.cfg.get("dodge_enabled", True) else "   Не мешать мышке в Доте"
         m.add_command(label=dodge_lbl, command=self._toggle_dodge_quick)
-        clk_lbl = "✓ Реальное время (часы)" if self.cfg.get("show_clock", True) else "Реальное время (часы)"
-        m.add_command(label=clk_lbl, command=lambda: self.set_show_clock(not self.cfg.get("show_clock", True)))
-        eq_lbl = "✓ Живой эквалайзер" if self.cfg.get("show_eq", True) else "Живой эквалайзер"
-        m.add_command(label=eq_lbl, command=lambda: self.set_show_eq(not self.cfg.get("show_eq", True)))
-        lyr_lbl = "✓ Караоке-текст песни" if self.cfg.get("show_lyrics", True) else "Караоке-текст песни"
+        lyr_lbl = "✓ Живой текст песни (караоке)" if self.cfg.get("show_lyrics", True) else "   Живой текст песни (караоке)"
         m.add_command(label=lyr_lbl, command=lambda: self.set_show_lyrics(not self.cfg.get("show_lyrics", True)))
-        lock_lbl = "✓ Позиция закреплена" if self.cfg.get("locked") else "Закрепить позицию"
+        eq_lbl = "✓ Эквалайзер" if self.cfg.get("show_eq", True) else "   Эквалайзер"
+        m.add_command(label=eq_lbl, command=lambda: self.set_show_eq(not self.cfg.get("show_eq", True)))
+        clk_lbl = "✓ Часы" if self.cfg.get("show_clock", True) else "   Часы"
+        m.add_command(label=clk_lbl, command=lambda: self.set_show_clock(not self.cfg.get("show_clock", True)))
+        lock_lbl = "✓ Закрепить на месте" if self.cfg.get("locked") else "   Закрепить на месте"
         m.add_command(label=lock_lbl, command=self._toggle_lock)
 
+        m.add_separator()
         pos_menu = tk.Menu(m, tearoff=0, bg=bg, fg=fg, activebackground=bg2, activeforeground=acc, bd=0, font=("Segoe UI", 9))
         for pcode, plbl in POSITION_PRESETS:
             pos_menu.add_command(label=plbl, command=lambda c=pcode: self.apply_position_preset(c))
-        m.add_cascade(label="📍 Быстрая позиция на экране", menu=pos_menu)
-        m.add_separator()
-        for code, lbl in SOURCE_MODES:
-            mark = "• " if self.cfg.get("music_source", "auto") == code else "   "
-            m.add_command(label=f"{mark}{lbl}", command=lambda c=code: self.set_music_source(c))
-        m.add_separator()
+        m.add_cascade(label="📍 Куда поставить на экране", menu=pos_menu)
+
+        style_menu = tk.Menu(m, tearoff=0, bg=bg, fg=fg, activebackground=bg2, activeforeground=acc, bd=0, font=("Segoe UI", 9))
+        for code, lbl in [
+            ("compact", "Стандартный (с кнопками)"),
+            ("mini", "Мини-полоска"),
+            ("hud", "Только трек"),
+        ]:
+            mark = "• " if self.cfg.get("style") == code else "   "
+            style_menu.add_command(label=f"{mark}{lbl}", command=lambda c=code: self._set_style(c))
+        m.add_cascade(label="📐 Размер плеера", menu=style_menu)
+
+        bg_menu = tk.Menu(m, tearoff=0, bg=bg, fg=fg, activebackground=bg2, activeforeground=acc, bd=0, font=("Segoe UI", 9))
         for name, _, _ in BG_PRESETS:
             mark = "• " if self.cfg.get("bg_theme") == name else "   "
-            m.add_command(label=f"{mark}Фон: {name}", command=lambda n=name: self._set_bg_theme(n))
-        m.add_separator()
-        for code, lbl in STYLE_MODES:
-            mark = "• " if self.cfg.get("style") == code else "   "
-            m.add_command(label=f"{mark}{lbl}", command=lambda c=code: self._set_style(c))
+            bg_menu.add_command(label=f"{mark}{name}", command=lambda n=name: self._set_bg_theme(n))
+        m.add_cascade(label="🎨 Фон карточки", menu=bg_menu)
+
+        src_menu = tk.Menu(m, tearoff=0, bg=bg, fg=fg, activebackground=bg2, activeforeground=acc, bd=0, font=("Segoe UI", 9))
+        for code, lbl in SOURCE_MODES:
+            mark = "• " if self.cfg.get("music_source", "auto") == code else "   "
+            src_menu.add_command(label=f"{mark}{lbl}", command=lambda c=code: self.set_music_source(c))
+        m.add_cascade(label="🎵 Откуда брать музыку", menu=src_menu)
+
         m.add_separator()
         upd_lbl = (
             f"⬇ Обновить до {self.pending_update['tag']}…"
             if (self.pending_update and self.pending_update.get("has_update"))
-            else "🔄 Проверить обновления (GitHub)…"
+            else "🔄 Проверить обновления…"
         )
         m.add_command(
             label=upd_lbl,
@@ -3847,7 +4726,7 @@ class Overlay:
                 else self.check_updates_async(manual=True)
             ),
         )
-        m.add_command(label="Скрыть оверлей", command=self._toggle)
+        m.add_command(label="Спрятать плеер", command=self._toggle)
         m.add_command(label="Выход", command=self._quit)
         self.menu = m
 
@@ -4084,6 +4963,7 @@ class Overlay:
 
     def _show_toast(self, text, color=None):
         self._toast_active = True
+        self._set_karaoke_layer_visible(False)
         col = color or self.current_accent()
         self._set_canvas_text(
             self.id_artist, self.id_artist_sh,
@@ -4107,31 +4987,295 @@ class Overlay:
         self._last_lyric_shown = None
         self._refresh_subtitle_line()
 
-    # ---- Караоке-строка текста песни (Synced Lyrics) и мини-история треков
-    def _start_lyrics_fetch(self, t):
+    # ---- Караоке-строка текста песни (60 FPS пословное появление в такт музыке без задержки!) и история
+    def _sync_pos_anchor(self, pos_s, snap=False):
+        now = time.perf_counter()
+        if snap or not self.playing:
+            self._pos_anchor_sec = float(pos_s)
+            self._pos_anchor_ts = now
+            return
+        est = self._pos_anchor_sec + max(0.0, now - self._pos_anchor_ts)
+        err = float(pos_s) - est
+        if abs(err) > 0.28:
+            self._pos_anchor_sec = float(pos_s)
+            self._pos_anchor_ts = now
+        elif err > 0.03:
+            # Если реальный плеер ушёл вперёд — догоняем быстро (82%), чтобы караоке НИКОГДА не отставало!
+            self._pos_anchor_sec = est + err * 0.82
+            self._pos_anchor_ts = now
+        else:
+            # Лёгкий джиттер назад сглаживаем мягко без рывков слов
+            self._pos_anchor_sec = est + err * 0.28
+            self._pos_anchor_ts = now
+
+    def _live_pos_sec(self):
+        if not self.playing or self._scrubbing:
+            return self.pos_sec
+        est = self._pos_anchor_sec + max(0.0, time.perf_counter() - self._pos_anchor_ts)
+        if self.duration > 0:
+            return min(self.duration, max(0.0, est))
+        return max(0.0, est)
+
+    def _synced_lyric_pos_sec(self):
+        off_s = float(self.cfg.get("lyric_offset_ms", 320)) / 1000.0
+        return max(0.0, self._live_pos_sec() + off_s)
+
+    def _update_beat_pulse(self, raw_pk, dt):
+        pk = max(0.0, float(raw_pk))
+        base_k = 1.0 - math.exp(-dt * 2.8)
+        self._beat_baseline += (pk - self._beat_baseline) * base_k
+        transient = pk - self._beat_baseline
+        if transient > 0.036:
+            hit = min(1.0, transient * 5.4)
+            if hit > self._beat_pulse:
+                self._beat_pulse = hit
+        self._beat_pulse *= math.exp(-dt * 8.5)
+        if self._beat_pulse < 0.005:
+            self._beat_pulse = 0.0
+
+    def _set_karaoke_layer_visible(self, on):
+        if not self.canvas or not getattr(self, "id_lyric_img", None):
+            return
+        want = bool(on)
+        if want == self._karaoke_visible:
+            return
+        self._karaoke_visible = want
+        if want:
+            self.canvas.itemconfigure(self.id_artist, state="hidden")
+            if self.id_artist_sh:
+                self.canvas.itemconfigure(self.id_artist_sh, state="hidden")
+            self.canvas.itemconfigure(self.id_lyric_img, state="normal")
+        else:
+            self.canvas.itemconfigure(self.id_lyric_img, state="hidden")
+            self.canvas.itemconfigure(self.id_artist, state="normal")
+            if self.id_artist_sh:
+                self.canvas.itemconfigure(self.id_artist_sh, state="normal")
+
+    def _ensure_lyric_masks(self, w, h=15):
+        if self._lyric_masks_w == w and self._lyric_mask_r is not None:
+            return
+        self._lyric_masks_w = w
+        mr = Image.new("L", (w, h), 255)
+        mlr = Image.new("L", (w, h), 255)
+        dr = ImageDraw.Draw(mr)
+        dlr = ImageDraw.Draw(mlr)
+        fr, fl = 11, 8
+        for i in range(min(fr, w)):
+            a = int(255 * (i / fr))
+            x = w - 1 - i
+            dr.line((x, 0, x, h), fill=a)
+            dlr.line((x, 0, x, h), fill=a)
+        for i in range(min(fl, w)):
+            a = int(255 * (i / fl))
+            dlr.line((i, 0, i, h), fill=a)
+        self._lyric_mask_r = mr
+        self._lyric_mask_lr = mlr
+
+    def _get_lyric_word_layout(self, entry, fnt):
+        fm = self.cfg.get("font_mode", "minecraft")
+        ckey = (entry["start"], entry["text"], fm)
+        if self._lyric_layout_cache and self._lyric_layout_cache[0] == ckey:
+            return self._lyric_layout_cache[1], self._lyric_layout_cache[2], self._lyric_layout_cache[3]
+        note_str = "♪ "
+        note_w = float(fnt.getlength(note_str))
+        space_w = max(3.5, float(fnt.getlength(" ")))
+        cur_x = note_w
+        items = []
+        for ws, we, tok in entry["words"]:
+            ww = max(2.0, float(fnt.getlength(tok)))
+            items.append((ws, we, tok, cur_x, ww))
+            cur_x += ww + space_w
+        total_w = max(note_w, cur_x - space_w)
+        self._lyric_layout_cache = (ckey, note_w, total_w, items)
+        return note_w, total_w, items
+
+    def _render_karaoke_frame(self, entry, t_pos, dt):
+        if not self.canvas or not self.id_lyric_img:
+            return
+        W = max(40, int(self._artist_max_px))
+        H = 15
+        self._ensure_lyric_masks(W, H)
+        fnt = self._pil_lyric_font()
+        note_w, total_w, items = self._get_lyric_word_layout(entry, fnt)
+
+        if entry["start"] != self._lyric_line_id:
+            self._lyric_line_id = entry["start"]
+            self._lyric_cam_x = 0.0
+
+        # Лёгкий импульс от реального бита музыки (WASAPI) + быстрый отклик на атаку слога
+        beat = self._beat_pulse
+        is_exact = bool(entry.get("exact_words"))
+        t_eff = t_pos + (0.038 if is_exact else 0.055) * beat
+
+        # Слово начинает мягко выплывать за 0.12с ДО атаки вокала и достигает 100% чёткости ровно В ТАКТ голосу!
+        lead_in = 0.115 if is_exact else 0.13
+        active_rx = note_w
+        for ws, we, _tok, wx, ww in items:
+            if t_eff <= (ws - lead_in):
+                break
+            dur_appear = min(0.155, max(0.068, (we - ws) * 0.62))
+            p = min(1.0, max(0.0, (t_eff - (ws - lead_in)) / dur_appear))
+            active_rx = wx + ww * ease_out(p)
+
+        max_cam = max(0.0, total_w - W + 4.0)
+        goal_cam = min(max_cam, max(0.0, active_rx - W * 0.66))
+        if abs(goal_cam - self._lyric_cam_x) > 0.15:
+            self._lyric_cam_x += (goal_cam - self._lyric_cam_x) * (1.0 - math.exp(-dt * 12.5))
+        else:
+            self._lyric_cam_x = goal_cam
+        cam_x = self._lyric_cam_x
+
+        # Мягкое угасание готовой строки за 0.11 сек до смены на следующую
+        rem = entry["end"] - t_pos
+        line_fade = min(1.0, max(0.0, rem / 0.11)) if rem < 0.11 else 1.0
+
+        wp = is_wallpaper_mode(self.cfg)
+        draw_sh = wp or self.cfg.get("font_mode", "minecraft") == "minecraft"
+        acc_hex = self.current_accent()
+        sung_hex = self._fg_color
+        glow_boost_hex = mix_hex(acc_hex, "#ffffff", 0.25 * beat)
+
+        im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+
+        # Нота в начале строки слегка пульсирует в такт биту
+        nx = int(round(-cam_x))
+        if nx + note_w > -2:
+            na = int(round(255 * line_fade))
+            note_col = hex_to_rgba_tuple(mix_hex(acc_hex, "#ffffff", 0.35 * beat), na)
+            if draw_sh:
+                d.text((nx + 1, 3), "♪", font=fnt, fill=(7, 8, 13, int(na * 0.88)))
+            d.text((nx, 2), "♪", font=fnt, fill=note_col)
+
+        for ws, we, tok, wx, ww in items:
+            if t_eff <= (ws - lead_in):
+                # Будущие слова ещё не появились — строка рождается по слову ровно в такт!
+                break
+            dx_f = wx - cam_x
+            if dx_f > W + 2:
+                break
+            if dx_f + ww < -4:
+                continue
+
+            dur_appear = min(0.155, max(0.068, (we - ws) * 0.62))
+            p_in = min(1.0, max(0.0, (t_eff - (ws - lead_in)) / dur_appear))
+            k_in = ease_out(p_in)
+
+            # Плавный всплывающий подъём слова снизу вверх + свечение текущего поющегося слова
+            y_off = (1.0 - k_in) * 2.2
+            if t_eff <= we:
+                glow = 1.0
+            else:
+                glow = max(0.0, 1.0 - (t_eff - we) / 0.24)
+            word_hex = mix_hex(sung_hex, glow_boost_hex, glow * (0.78 + 0.22 * beat))
+            alpha = int(round(255 * k_in * line_fade))
+            if alpha <= 2:
+                continue
+
+            ix = int(round(dx_f))
+            iy = int(round(2.0 + y_off))
+
+            if p_in >= 0.995:
+                if draw_sh:
+                    d.text((ix + 1, iy + 1), tok, font=fnt, fill=(7, 8, 13, int(alpha * 0.88)))
+                d.text((ix, iy), tok, font=fnt, fill=hex_to_rgba_tuple(word_hex, alpha))
+            else:
+                # Субсловное мягкое раскрытие слева направо (перо 9px) на появляющемся слове
+                tw_i = max(4, int(math.ceil(ww)) + 4)
+                w_im = Image.new("RGBA", (tw_i, H), (0, 0, 0, 0))
+                wd = ImageDraw.Draw(w_im)
+                if draw_sh:
+                    wd.text((1, iy + 1), tok, font=fnt, fill=(7, 8, 13, int(alpha * 0.88)))
+                wd.text((0, iy), tok, font=fnt, fill=hex_to_rgba_tuple(word_hex, alpha))
+
+                w_mask = Image.new("L", (tw_i, H), 0)
+                md = ImageDraw.Draw(w_mask)
+                feather = 9.0
+                front = (ww + feather) * k_in
+                for px in range(tw_i):
+                    if px <= front - feather:
+                        ma = 255
+                    elif px >= front:
+                        ma = 0
+                    else:
+                        ma = int(255 * ((front - px) / feather))
+                    if ma > 0:
+                        md.line((px, 0, px, H), fill=ma)
+                wr, wg, wb, wa = w_im.split()
+                w_im = Image.merge("RGBA", (wr, wg, wb, ImageChops.multiply(wa, w_mask)))
+                im.alpha_composite(w_im, (max(0, ix), 0) if ix >= 0 else (0, 0), (0 if ix >= 0 else -ix, 0))
+
+        if cam_x > 1.0 or (total_w - cam_x) > W:
+            mask = self._lyric_mask_lr if cam_x > 1.0 else self._lyric_mask_r
+            r, g, b, a = im.split()
+            im = Image.merge("RGBA", (r, g, b, ImageChops.multiply(a, mask)))
+
+        self._img_refs["lyric_cur"] = ImageTk.PhotoImage(im)
+        self.canvas.itemconfigure(self.id_lyric_img, image=self._img_refs["lyric_cur"])
+        self._set_karaoke_layer_visible(True)
+
+    def _tick_karaoke_60fps(self):
+        now = time.perf_counter()
+        dt = min(0.08, max(0.001, now - self._lyric_last_ts))
+        self._lyric_last_ts = now
+
+        can_karaoke = bool(
+            self.shown
+            and self.canvas
+            and not self._toast_active
+            and not self._prog_hover
+            and not self._scrubbing
+            and self.cfg.get("show_lyrics", True)
+            and self._cur_lyrics
+            and self.last_track
+        )
+        if can_karaoke:
+            t_pos = self._synced_lyric_pos_sec()
+            ent = lookup_active_lyric_entry(self._cur_lyrics, t_pos)
+            if ent is not None:
+                self._last_lyric_shown = "__karaoke__"
+                self._render_karaoke_frame(ent, t_pos, dt)
+                self.root.after(16 if self.playing else 65, self._tick_karaoke_60fps)
+                return
+            elif self._karaoke_visible:
+                self._last_lyric_shown = None
+                self._refresh_subtitle_line()
+
+        self.root.after(55 if (self.shown and self._cur_lyrics) else 140, self._tick_karaoke_60fps)
+
+    def _start_lyrics_fetch(self, t, force_dur=None):
         if not t:
             self._cur_lyrics = []
             self._lyrics_track_key = None
+            self._lyrics_fetched_dur = 0.0
             return
         title = (t.get("title") or "").strip()
         artist = (t.get("artist") or "").strip()
         if not title or is_placeholder_media_title(title, artist):
             self._cur_lyrics = []
             self._lyrics_track_key = None
+            self._lyrics_fetched_dur = 0.0
             return
         tkey = (title.lower(), artist.lower())
-        if tkey == self._lyrics_track_key and self._cur_lyrics:
-            return
+        dur = float(force_dur if force_dur is not None else (t.get("duration") or self.duration or 0.0))
+        same_key = (tkey == self._lyrics_track_key)
+        if same_key and self._cur_lyrics:
+            # Перезапрашиваем только если раньше длительность была неизвестна (<=15с), а теперь пришла реальная!
+            if dur <= 15.0 or (self._lyrics_fetched_dur > 15.0 and abs(dur - self._lyrics_fetched_dur) <= 5.0):
+                return
+        if not same_key:
+            self._cur_lyrics = []
+            self._lyric_line_id = None
+            self._lyric_layout_cache = None
+            self._last_lyric_shown = None
         self._lyrics_track_key = tkey
-        self._cur_lyrics = []
-        self._last_lyric_shown = None
+        self._lyrics_fetched_dur = dur
         if not self.cfg.get("show_lyrics", True):
             return
-        dur = self.duration
 
         def worker():
             lines = fetch_synced_lyrics(title, artist, dur)
-            self.q.put(("lyrics_loaded", (tkey, lines)))
+            self.q.put(("lyrics_loaded", (tkey, dur, lines)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4139,18 +5283,13 @@ class Overlay:
         if not self.canvas or self._toast_active or self._prog_hover or self._scrubbing:
             return
         if self.cfg.get("show_lyrics", True) and self._cur_lyrics and self.last_track:
-            ln = lookup_lyric_line(self._cur_lyrics, self.pos_sec)
-            if ln:
-                disp = f"♪ {ln}"
-                if disp != self._last_lyric_shown:
-                    self._last_lyric_shown = disp
-                    col = mix_hex(self._fg_color, self.current_accent(), 0.24)
-                    self._set_canvas_text(
-                        self.id_artist, self.id_artist_sh,
-                        self._fit_text(disp, self._artist_font, self._artist_max_px),
-                        col,
-                    )
+            t_pos = self._synced_lyric_pos_sec()
+            ent = lookup_active_lyric_entry(self._cur_lyrics, t_pos)
+            if ent is not None:
+                self._last_lyric_shown = "__karaoke__"
+                self._render_karaoke_frame(ent, t_pos, 0.016)
                 return
+        self._set_karaoke_layer_visible(False)
         artist = self._default_artist_fallback(self.last_track)
         if artist != self._last_lyric_shown:
             self._last_lyric_shown = artist
@@ -4322,6 +5461,7 @@ class Overlay:
             if self.duration > 0:
                 delta = -5.0 if name == "seek_back" else 5.0
                 self.pos_sec = min(self.duration, max(0.0, self.pos_sec + delta))
+                self._sync_pos_anchor(self.pos_sec, snap=True)
                 self.progress = self.pos_sec / self.duration
                 self._seek_lock_until = time.monotonic() + 0.9
                 self._draw_progress_bar()
@@ -4733,11 +5873,16 @@ class Overlay:
                             self.toast_job = self.root.after(3200, self._restore_artist_after_toast)
                             self._flash()
                 elif kind == "lyrics_loaded":
-                    tkey, lines = data
+                    tkey, loaded_dur, lines = data
                     if tkey == self._lyrics_track_key:
-                        self._cur_lyrics = lines or []
-                        self._last_lyric_shown = None
-                        self._refresh_subtitle_line()
+                        # Не даём старому запросу с dur=0 перезаписать уже найденный точный ответ с dur>15!
+                        if not (loaded_dur <= 15.0 and self._lyrics_fetched_dur > 15.0 and self._cur_lyrics):
+                            if lines or not self._cur_lyrics:
+                                self._cur_lyrics = lines or []
+                                self._lyric_line_id = None
+                                self._lyric_layout_cache = None
+                                self._last_lyric_shown = None
+                                self._refresh_subtitle_line()
                 elif kind == "source":
                     appid, mode = data
                     self.active_source_kind = classify_appid(appid) if appid else mode
@@ -4758,15 +5903,26 @@ class Overlay:
                 elif kind == "playing":
                     if bool(data) != self.playing:
                         self.playing = bool(data)
+                        self._sync_pos_anchor(self.pos_sec, snap=True)
                         self._update_play_icon()
                 elif kind == "progress":
                     ratio, pos_s, dur = data
                     self.duration = dur
+                    if (
+                        dur > 15.0
+                        and self.last_track
+                        and self.cfg.get("show_lyrics", True)
+                        and self._lyrics_track_key
+                        and (self._lyrics_fetched_dur <= 15.0 or abs(dur - self._lyrics_fetched_dur) > 6.0)
+                    ):
+                        self._start_lyrics_fetch(self.last_track, force_dur=dur)
                     if not self._scrubbing and time.monotonic() >= self._seek_lock_until:
                         self.progress = ratio
                         self.pos_sec = pos_s
+                        self._sync_pos_anchor(pos_s, snap=False)
                         self._draw_progress_bar()
-                        self._refresh_subtitle_line()
+                        if not self._karaoke_visible:
+                            self._refresh_subtitle_line()
                 elif kind == "tray":
                     if data == "toggle":
                         self._toggle()
@@ -4882,14 +6038,17 @@ class Overlay:
     def _on_track(self, t, cover_only=False):
         _, _, cov = self._card_dims()
         if not cover_only and not self._scrubbing:
-            self.progress = 0.0
-            self.pos_sec = 0.0
-            if t is None:
-                self.duration = 0.0
+            new_dur = float((t or {}).get("duration") or 0.0)
+            new_pos = float((t or {}).get("pos") or 0.0)
+            self.duration = new_dur
+            self.pos_sec = min(new_dur, max(0.0, new_pos)) if new_dur > 0 else 0.0
+            self.progress = (self.pos_sec / new_dur) if new_dur > 0 else 0.0
+            self._sync_pos_anchor(self.pos_sec, snap=True)
             self._draw_progress_bar()
         if t is None:
             self._cur_lyrics = []
             self._lyrics_track_key = None
+            self._lyrics_fetched_dur = 0.0
             self._last_lyric_shown = None
             raw_title = "Плеер готов"
             artist = self._fit_text(self._default_artist_fallback(None), self._artist_font, self._artist_max_px)
