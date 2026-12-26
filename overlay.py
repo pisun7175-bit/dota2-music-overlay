@@ -71,7 +71,7 @@ from icons import (
 
 APP_NAME = "DotaOverlay"
 APP_TITLE = "Dota Overlay"
-APP_VERSION = "3.18"
+APP_VERSION = "3.19"
 
 YANDEX_EXE = "яндекс музыка.exe"
 FCK_EXE = "f_ckcensor.exe"
@@ -296,6 +296,7 @@ DEFAULTS = {
     "custom_wallpaper": "",
     "wallpaper_dim": 24,
     "volume_step": 5,
+    "intercept_vol_keys": True,
     "flash_seconds": 2.5,
     "ptt_enabled": False,
     "ptt_vk": 0x05,
@@ -834,6 +835,138 @@ class HotkeyManager:
                 self._register_current()
             elif msg.message == WM_APP_PAUSE_HK:
                 self._unregister_all()
+
+
+# ---------------------------------------------------------------- Перехват кнопок громкости наушников / клавиатуры
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_QUIT = 0x0012
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+
+_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+try:
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = wintypes.HANDLE
+    user32.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+except Exception:
+    pass
+
+
+class VolumeKeyHook:
+    """Низкоуровневый перехватчик WH_KEYBOARD_LL для VK_VOLUME_UP / DOWN / MUTE."""
+
+    _VK_MAP = {
+        VK_VOLUME_UP: "vol_up",
+        VK_VOLUME_DOWN: "vol_down",
+        VK_VOLUME_MUTE: "mute",
+    }
+
+    def __init__(self, out_q, enabled=False):
+        self.out = out_q
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._tid = None
+        self._hook = None
+        self._thread = None
+        self._proc = None
+        if enabled:
+            self.set_enabled(True)
+
+    def set_enabled(self, enabled):
+        want = bool(enabled)
+        with self._lock:
+            if want == self._enabled:
+                return
+            self._enabled = want
+            if want:
+                self._start_locked()
+            else:
+                self._stop_locked()
+
+    def stop(self):
+        with self._lock:
+            self._enabled = False
+            self._stop_locked()
+
+    def _start_locked(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _stop_locked(self):
+        tid = self._tid
+        self._tid = None
+        if tid:
+            try:
+                user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+    def _run(self):
+        tid = kernel32.GetCurrentThreadId()
+        with self._lock:
+            if not self._enabled:
+                return
+            self._tid = tid
+
+        def _callback(nCode, wParam, lParam):
+            if nCode >= 0 and self._enabled:
+                try:
+                    kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                    action = self._VK_MAP.get(kb.vkCode)
+                    if action is not None:
+                        if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                            self.out.put(("hotkey", action))
+                        if wParam in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
+                            return 1
+                except Exception:
+                    pass
+            return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+
+        self._proc = _HOOKPROC(_callback)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
+        if not self._hook:
+            write_log("VolumeKeyHook: SetWindowsHookExW failed")
+            with self._lock:
+                if self._tid == tid:
+                    self._tid = None
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            try:
+                if self._hook:
+                    user32.UnhookWindowsHookEx(self._hook)
+            except Exception:
+                pass
+            self._hook = None
+            self._proc = None
+            with self._lock:
+                if self._tid == tid:
+                    self._tid = None
 
 
 # ---------------------------------------------------------------- Громкость активного плеера (с плавным 60 FPS аудио-фейдером!)
@@ -3013,6 +3146,14 @@ class SettingsDialog:
             if action in lbl_map:
                 self._add_hotkey_row(s_main, action, lbl_map[action], hks, card, bg2, fg, dim)
 
+        self._vol_hook_var = tk.BooleanVar(value=bool(self.app.cfg.get("intercept_vol_keys", True)))
+        self._toggle_row(
+            s_main,
+            "🎧 Кнопки громкости наушников → громкость плеера",
+            "Перехватывает системные кнопки + / − / Mute на наушниках и клавиатуре, чтобы менять громкость только плеера, а не общий звук Windows.",
+            self._vol_hook_var, self._toggle_vol_hook, card, fg, dim, pad_top=8,
+        )
+
         adv_keys = self._collapsible(
             parent,
             "Дополнительные клавиши (перемотка, лайк, караоке, история…)",
@@ -3031,6 +3172,13 @@ class SettingsDialog:
         )
         rst.pack(side="left")
         rst.bind("<Button-1>", lambda e: self._reset_binds(bg2, fg))
+
+    def _toggle_vol_hook(self):
+        enabled = bool(self._vol_hook_var.get())
+        self.app.cfg["intercept_vol_keys"] = enabled
+        save_config(self.app.cfg)
+        if getattr(self.app, "vol_hook", None) is not None:
+            self.app.vol_hook.set_enabled(enabled)
 
     def _start_recording(self, action, acc, bg2, fg):
         self._stop_ptt_rec()
@@ -3596,6 +3744,7 @@ class Overlay:
         self.volume = None
         self.media = None
         self.hotkeys = None
+        self.vol_hook = None
         self.gsi = None
         self.tray = None
 
@@ -3613,7 +3762,13 @@ class Overlay:
         self.root.after(16, self._tick_marquee_60fps)
         self.root.after(16, self._tick_karaoke_60fps)
         ptt_on = bool(self.cfg.get("ptt_enabled", False))
-        self.root.after(45 if ptt_on else 95, self._tick_ptt_and_ghost)
+        fast_dodge = (
+            self.shown
+            and bool(self.cfg.get("dodge_enabled", True))
+            and (self.cfg.get("dodge_mode", "dota") == "always" or is_dota_foreground())
+        )
+        interval_ms = 16 if fast_dodge else (45 if ptt_on else 95)
+        self.root.after(interval_ms, self._tick_ptt_and_ghost)
         self.root.after(500, self._tick_clock)
         self.root.after(2000, self._keep_on_top)
         if self.cfg.get("auto_check_updates", True):
@@ -3637,6 +3792,7 @@ class Overlay:
         self.volume.set_target(None, self.cfg.get("music_source", "auto"))
         self.media = MediaWatcher(self.q, self.cfg.get("music_source", "auto"))
         self.hotkeys = HotkeyManager(self.q, self.cfg["hotkeys"])
+        self.vol_hook = VolumeKeyHook(self.q, enabled=bool(self.cfg.get("intercept_vol_keys", True)))
         self.gsi = DotaGSIServer(
             lambda st: self.q.put(("gsi", st)),
             on_clock_event=lambda kind, msg: self.q.put(("gsi_timer", (kind, msg))),
@@ -4870,7 +5026,7 @@ class Overlay:
         pt = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return False
-        pad = 6
+        pad = 14
         return (self.base_x - pad <= pt.x <= self.base_x + self.card_w + pad) and (
             self.base_y - pad <= pt.y <= self.base_y + self.card_h + pad
         )
@@ -4890,14 +5046,19 @@ class Overlay:
                 new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
 
-        # Плавное авто-затухание карточки до 14% при увороте от курсора
+        # Мгновенное исчезание карточки при наведении курсора в режиме уворота и плавное возвращение
         if self.shown and not self.anim_job:
-            goal_a = min(self.alpha, 0.14) if dodge_now else self.alpha
-            if abs(goal_a - self._shown_alpha) > 0.008:
-                self._shown_alpha += (goal_a - self._shown_alpha) * 0.42
-                if abs(goal_a - self._shown_alpha) <= 0.01:
-                    self._shown_alpha = goal_a
-                self.root.attributes("-alpha", max(0.05, self._shown_alpha))
+            if dodge_now:
+                if self._shown_alpha != 0.0:
+                    self._shown_alpha = 0.0
+                    self.root.attributes("-alpha", 0.0)
+            else:
+                goal_a = self.alpha
+                if abs(goal_a - self._shown_alpha) > 0.008:
+                    self._shown_alpha += (goal_a - self._shown_alpha) * 0.42
+                    if abs(goal_a - self._shown_alpha) <= 0.01:
+                        self._shown_alpha = goal_a
+                    self.root.attributes("-alpha", max(0.0, self._shown_alpha))
 
     def _raise_top(self):
         user32.SetWindowPos(self._hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
@@ -4944,7 +5105,13 @@ class Overlay:
         except Exception:
             pass
         ptt_on = bool(self.cfg.get("ptt_enabled", False))
-        self.root.after(45 if ptt_on else 95, self._tick_ptt_and_ghost)
+        fast_dodge = (
+            self.shown
+            and bool(self.cfg.get("dodge_enabled", True))
+            and (self.cfg.get("dodge_mode", "dota") == "always" or is_dota_foreground())
+        )
+        interval_ms = 16 if fast_dodge else (45 if ptt_on else 95)
+        self.root.after(interval_ms, self._tick_ptt_and_ghost)
 
     def apply_gsi_now(self):
         if self.volume is None or not self.cfg.get("gsi_enabled", True) or self.gsi_state == "inactive":
@@ -5802,6 +5969,10 @@ class Overlay:
             self.toggle_history_popup()
 
     def _open_context_menu(self, e):
+        ctrl_held = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+        if not ctrl_held and self._compute_dodge_wanted(False):
+            self._sync_ghost_style(force=True)
+            return
         bg, bg2 = get_theme_colors(self.cfg)
         self._build_context_menu(bg, bg2, "#f2f3f7", self.current_accent())
         self.menu.tk_popup(e.x_root, e.y_root)
@@ -5913,6 +6084,11 @@ class Overlay:
             except Exception:
                 pass
         save_config(self.cfg)
+        try:
+            if getattr(self, "vol_hook", None) is not None:
+                self.vol_hook.stop()
+        except Exception:
+            pass
         try:
             if self.tray:
                 self.tray.stop()
