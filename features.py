@@ -689,6 +689,13 @@ SITE_BRAND_SUFFIXES = (
     " — YouTube Music",
     " | ВКонтакте",
     " — ВКонтакте",
+    " | Listen online for free on SoundCloud",
+    " - Listen online for free on SoundCloud",
+    " — Listen online for free on SoundCloud",
+    " | SoundCloud",
+    " — SoundCloud",
+    " - SoundCloud",
+    " on SoundCloud",
 )
 
 BROWSER_TITLE_SUFFIXES = (
@@ -756,6 +763,9 @@ PLACEHOLDER_MEDIA_TITLES = {
     "друзья",
     "сообщества",
     "добро пожаловать | вконтакте",
+    "soundcloud",
+    "stream",
+    "discover",
 }
 
 GENERIC_PAGE_PREFIXES = (
@@ -773,6 +783,7 @@ GENERIC_PAGE_PREFIXES = (
     "яндекс.музыка",
     "моя волна",
     "коллекция",
+    "soundcloud",
     "новая вкладка",
     "new tab",
 )
@@ -972,6 +983,8 @@ MUSIC_SITE_KEYWORDS = (
     "music.yandex",
     "youtube music",
     "soundcloud",
+    "soundcloud.com",
+    "listen online for free on soundcloud",
     "open.spotify",
     "spotify – web player",
     "spotify - web player",
@@ -1055,9 +1068,11 @@ def _firefox_tab_has_mute_button(uia, tab_el):
     try:
         bcond = uia.CreatePropertyCondition(30003, 50000)  # Button
         btns = tab_el.FindAll(4, bcond)
-        for i in range(min(btns.Length, 5)):
+        for i in range(min(btns.Length, 10)):
             bnm = (btns.GetElement(i).CurrentName or "").strip().lower()
-            if any(k in bnm for k in ("отключить звук", "mute tab", "playing", "воспроизвед")):
+            if not bnm or "unmute" in bnm or "включить звук" in bnm:
+                continue
+            if any(k in bnm for k in ("отключить звук", "выключить звук", "mute tab", "mute", "playing", "воспроизвед")):
                 return True
     except Exception:
         pass
@@ -1097,34 +1112,45 @@ def is_browser_playing_music_only(exe_name, smtc_title="", smtc_artist="", force
         return False
 
     has_st = len(st_norm) >= 3 and not is_placeholder_media_title(st_clean, sa_clean)
+    sa_norm = _norm_spaces(sa_clean)
     st_prefix = st_norm[:24] if len(st_norm) >= 24 else st_norm
 
+    def _is_sc_track_title(title_norm):
+        return bool(
+            has_st
+            and sa_norm
+            and f"{st_norm} by {sa_norm}" in title_norm
+        )
+
     win_classes = []
+    matched_other_title = False
     for _, raw_wtitle, _ in hwnds:
         c_win, _ = _strip_tab_audio_badge(raw_wtitle)
         kind_w = _classify_web_tab(c_win)
         c_win_norm = _norm_spaces(c_win)
         win_classes.append((c_win, kind_w))
         if has_st and (st_norm in c_win_norm or (len(st_prefix) >= 12 and st_prefix in c_win_norm)):
-            if kind_w in ("non_music", "other"):
+            if kind_w == "non_music":
                 _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
                 return False
-            if kind_w == "music":
+            if kind_w == "music" or _is_sc_track_title(c_win_norm):
                 _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": True})
                 return True
+            if kind_w == "other":
+                matched_other_title = True
 
     uia, _ = _get_thread_uia()
     all_tabs = []       # [(clean_title, tab_kind, is_audible_tab)]
     if uia:
         tab_cond = uia.CreatePropertyCondition(30003, 50019)  # TabItem
-        for h, _, cls_nm in hwnds[:3]:
+        for h, _, cls_nm in hwnds[:6]:
             try:
                 root_el = uia.ElementFromHandle(h)
                 if not root_el:
                     continue
                 tabs = root_el.FindAll(4, tab_cond)
                 is_moz = "MozillaWindowClass" in cls_nm
-                for i in range(min(tabs.Length, 35)):
+                for i in range(min(tabs.Length, 60)):
                     tel = tabs.GetElement(i)
                     raw_tnm = tel.CurrentName or ""
                     clean_t, had_audio = _strip_tab_audio_badge(raw_tnm)
@@ -1138,42 +1164,60 @@ def is_browser_playing_music_only(exe_name, smtc_title="", smtc_artist="", force
                 pass
 
     # А. Если название из SMTC совпадает с заголовком вкладки обычного YouTube / Twitch / видео — сразу отклоняем!
+    #    Если вкладка музыкальная или совпадает с форматом SoundCloud ("title by artist") — сразу принимаем!
     if has_st:
         for clean_t, tkind, _ in all_tabs:
             ct_norm = _norm_spaces(clean_t)
             if st_norm in ct_norm or (len(st_prefix) >= 12 and st_prefix in ct_norm):
-                if tkind in ("non_music", "other"):
+                if tkind == "non_music":
                     _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
                     return False
-                if tkind == "music":
+                if tkind == "music" or _is_sc_track_title(ct_norm):
                     _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": True})
                     return True
+                if tkind == "other":
+                    matched_other_title = True
 
-    # Б. Если браузер пометил вкладки значком звука 🔊: если звучит хотя бы один YouTube/видеосайт — отклоняем, чтобы не ставить видео на паузу!
+    any_music_open = any(tk in ("music", "vk_page") for _, tk, _ in all_tabs) or any(
+        kw in ("music", "vk_page") for _, kw in win_classes
+    )
+
+    # Б. Если браузер пометил вкладки значком звука 🔊:
+    #    - если звучит обычный YouTube/видеосайт — отклоняем;
+    #    - если звучит музыкальная вкладка (ЯМ/SC/ВК/YTM/Spotify) — принимаем;
+    #    - если звучит вкладка "other", но она совпадает с треком и исполнителем (SoundCloud без бренда в заголовке) — принимаем.
     audible_tabs = [t for t in all_tabs if t[2]]
     if audible_tabs:
-        if any(tk in ("non_music", "other") for _, tk, _ in audible_tabs):
+        if any(tk == "non_music" for _, tk, _ in audible_tabs):
             _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
             return False
-        has_audible_music = any(tk in ("music", "vk_page") for _, tk, _ in audible_tabs)
-        _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": has_audible_music})
-        return has_audible_music
-
-    # В. Если активная открытая вкладка окна — обычный YouTube / Twitch / сериал (и выше музыка положительно не подтвердилась) — отклоняем!
-    if any(kw == "non_music" for _, kw in win_classes):
+        if any(tk in ("music", "vk_page") for _, tk, _ in audible_tabs):
+            _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": True})
+            return True
+        if has_st and sa_norm and any(
+            st_norm in _norm_spaces(ct) and sa_norm in _norm_spaces(ct)
+            for ct, tk, _ in audible_tabs if tk == "other"
+        ):
+            _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": True})
+            return True
         _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
         return False
 
-    # В2. Если в браузере открыта хоть одна вкладка YouTube / видео, а звучащую вкладку определить не удалось —
-    # не рискуем: лучше не подхватить музыку, чем глушить или ставить на паузу видео.
-    if any(tk == "non_music" for _, tk, _ in all_tabs):
+    # В. Если музыкальная вкладка НЕ открыта, а открыта вкладка YouTube / видео — отклоняем!
+    #    Если музыкальная вкладка ОТКРЫТА, и SMTC прислал реальное название трека, которое НЕ совпало с non_music вкладкой
+    #    (и ни одна non_music вкладка не звучит) — разрешаем музыку (например SoundCloud играет в фоне при открытой паузной вкладке YouTube).
+    if matched_other_title and not any_music_open:
+        _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
+        return False
+
+    if any(kw == "non_music" for _, kw in win_classes) or any(tk == "non_music" for _, tk, _ in all_tabs):
+        if any_music_open and has_st:
+            _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": True})
+            return True
         _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": False})
         return False
 
     # Г. Разрешаем браузер ТОЛЬКО если среди открытых вкладок / окон реально есть музыкальный сервис!
-    any_music_open = any(tk in ("music", "vk_page") for _, tk, _ in all_tabs) or any(
-        kw in ("music", "vk_page") for _, kw in win_classes
-    )
     _MUSIC_CHECK_CACHE.update({"key": cache_key, "ts": now, "val": any_music_open})
     return any_music_open
 
@@ -1596,7 +1640,7 @@ def is_dota_foreground():
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
-        if hwnd == _FG_CACHE["hwnd"] and (now - _FG_CACHE["ts"]) < 0.6:
+        if hwnd == _FG_CACHE["hwnd"] and (now - _FG_CACHE["ts"]) < 3.0:
             return _FG_CACHE["is_dota"]
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
