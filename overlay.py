@@ -71,7 +71,7 @@ from icons import (
 
 APP_NAME = "DotaOverlay"
 APP_TITLE = "Dota Overlay"
-APP_VERSION = "3.19"
+APP_VERSION = "3.20"
 
 YANDEX_EXE = "яндекс музыка.exe"
 FCK_EXE = "f_ckcensor.exe"
@@ -354,7 +354,11 @@ WS_EX_TOPMOST = 0x00000008
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 HWND_TOPMOST = -1
-SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x2, 0x1, 0x10
+SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x2, 0x1, 0x4, 0x10, 0x20
+# Не ставим bAlpha = 0 (alpha = 0.0), иначе Windows 11 DWM переключает безрамочную Dota 2
+# в Direct/Independent Flip и обратно, вызывая яркую вспышку гаммы на весь монитор.
+# При alpha = 0.012 (bAlpha = 3/255 ≈ 1.1%) окно полностью невидимо глазу, но DWM не меняет режим экрана.
+DODGE_HIDDEN_ALPHA = 0.012
 
 VK_NAMES = {
     0x04: "Mouse3 (Колесо)", 0x05: "Mouse4 (Боковая 1)", 0x06: "Mouse5 (Боковая 2)",
@@ -3762,11 +3766,7 @@ class Overlay:
         self.root.after(16, self._tick_marquee_60fps)
         self.root.after(16, self._tick_karaoke_60fps)
         ptt_on = bool(self.cfg.get("ptt_enabled", False))
-        fast_dodge = (
-            self.shown
-            and bool(self.cfg.get("dodge_enabled", True))
-            and (self.cfg.get("dodge_mode", "dota") == "always" or is_dota_foreground())
-        )
+        fast_dodge = self.shown and bool(self.cfg.get("dodge_enabled", True))
         interval_ms = 16 if fast_dodge else (45 if ptt_on else 95)
         self.root.after(interval_ms, self._tick_ptt_and_ghost)
         self.root.after(500, self._tick_clock)
@@ -5012,7 +5012,7 @@ class Overlay:
         _, bg2 = get_theme_colors(self.cfg)
         apply_win11_corners(hwnd, bg2, small=(self.cfg.get("style") == "mini"))
 
-    def _compute_dodge_wanted(self, ctrl_held):
+    def _is_dodge_context(self, ctrl_held):
         if not self.shown or not self.cfg.get("dodge_enabled", True) or ctrl_held:
             return False
         if self._scrubbing or self._vol_dragging:
@@ -5023,21 +5023,67 @@ class Overlay:
             return False
         if self.cfg.get("dodge_mode", "dota") != "always" and not is_dota_foreground():
             return False
+        return True
+
+    def _compute_dodge_wanted(self, ctrl_held, dodge_ctx=None):
+        if dodge_ctx is None:
+            dodge_ctx = self._is_dodge_context(ctrl_held)
+        if not dodge_ctx:
+            return False
         pt = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return False
-        pad = 14
+        # Небольшой гистерезис (14 px на вход, 24 px на выход), чтобы карточка не мигала на границе
+        pad = 24 if self._dodge_active else 14
         return (self.base_x - pad <= pt.x <= self.base_x + self.card_w + pad) and (
             self.base_y - pad <= pt.y <= self.base_y + self.card_h + pad
         )
 
+    def _set_win11_border_visible(self, visible):
+        if not IS_WIN11:
+            return
+        try:
+            hwnd = self._hwnd()
+            if visible:
+                _, bg2 = get_theme_colors(self.cfg)
+                col = ctypes.c_uint(hex_to_colorref(bg2))
+            else:
+                col = ctypes.c_uint(0xFFFFFFFE)  # DWMWA_COLOR_NONE
+            dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)
+        except Exception:
+            pass
+
+    def _reset_canvas_hover_cursor(self):
+        if not self.canvas:
+            return
+        try:
+            if self.canvas.cget("cursor") != "":
+                self.canvas.configure(cursor="")
+            if self._prog_hover:
+                self._prog_hover = False
+                self._draw_progress_bar()
+                if not self._toast_active:
+                    self._restore_artist_after_toast()
+            if self._vol_hover:
+                self._vol_hover = False
+                self._render_vol_slider()
+        except Exception:
+            pass
+
     def _sync_ghost_style(self, force=False):
         ctrl_held = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-        dodge_now = self._compute_dodge_wanted(ctrl_held)
+        dodge_ctx = self._is_dodge_context(ctrl_held)
+        dodge_now = self._compute_dodge_wanted(ctrl_held, dodge_ctx=dodge_ctx)
+        prev_dodge = self._dodge_active
         self._dodge_active = dodge_now
-        want_transparent = (bool(self.cfg.get("click_through", False)) and not ctrl_held) or dodge_now
+
+        # Держим WS_EX_TRANSPARENT включённым всё время, пока активна Dota 2 (и не зажат Ctrl),
+        # чтобы окно никогда не перехватывало курсор (белую руку hand2) и случайные клики в первые миллисекунды наведения.
+        want_transparent = (bool(self.cfg.get("click_through", False)) and not ctrl_held) or dodge_ctx
         if force or want_transparent != self._ghost_applied:
             self._ghost_applied = want_transparent
+            if want_transparent:
+                self._reset_canvas_hover_cursor()
             hwnd = self._hwnd()
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             if want_transparent:
@@ -5045,20 +5091,27 @@ class Overlay:
             else:
                 new_style = (style | WS_EX_LAYERED) & ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
 
-        # Мгновенное исчезание карточки при наведении курсора в режиме уворота и плавное возвращение
+        if force or dodge_now != prev_dodge:
+            self._set_win11_border_visible(not dodge_now)
+
+        # Мгновенное исчезание карточки без bAlpha=0 (чтобы DWM не мигал всем экраном) и плавное возвращение
         if self.shown and not self.anim_job:
             if dodge_now:
-                if self._shown_alpha != 0.0:
-                    self._shown_alpha = 0.0
-                    self.root.attributes("-alpha", 0.0)
+                if abs(self._shown_alpha - DODGE_HIDDEN_ALPHA) > 0.001:
+                    self._shown_alpha = DODGE_HIDDEN_ALPHA
+                    self.root.attributes("-alpha", DODGE_HIDDEN_ALPHA)
             else:
                 goal_a = self.alpha
                 if abs(goal_a - self._shown_alpha) > 0.008:
                     self._shown_alpha += (goal_a - self._shown_alpha) * 0.42
                     if abs(goal_a - self._shown_alpha) <= 0.01:
                         self._shown_alpha = goal_a
-                    self.root.attributes("-alpha", max(0.0, self._shown_alpha))
+                    self.root.attributes("-alpha", max(DODGE_HIDDEN_ALPHA, self._shown_alpha))
 
     def _raise_top(self):
         user32.SetWindowPos(self._hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
@@ -5105,11 +5158,7 @@ class Overlay:
         except Exception:
             pass
         ptt_on = bool(self.cfg.get("ptt_enabled", False))
-        fast_dodge = (
-            self.shown
-            and bool(self.cfg.get("dodge_enabled", True))
-            and (self.cfg.get("dodge_mode", "dota") == "always" or is_dota_foreground())
-        )
+        fast_dodge = self.shown and bool(self.cfg.get("dodge_enabled", True))
         interval_ms = 16 if fast_dodge else (45 if ptt_on else 95)
         self.root.after(interval_ms, self._tick_ptt_and_ghost)
 
@@ -5970,7 +6019,7 @@ class Overlay:
 
     def _open_context_menu(self, e):
         ctrl_held = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-        if not ctrl_held and self._compute_dodge_wanted(False):
+        if not ctrl_held and self._is_dodge_context(False):
             self._sync_ghost_style(force=True)
             return
         bg, bg2 = get_theme_colors(self.cfg)
